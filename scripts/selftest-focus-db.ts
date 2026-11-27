@@ -424,6 +424,260 @@ async function main() {
     await db.execute(sql`UPDATE deals SET stage = 'hold' WHERE tenant_id = ${C}`);
     const gc2 = await generateForTenant(C, { now: at });
     check(`bulk: ${BULK} reminders resolved in one run`, gc2.resolved === BULK && gc2.created === 0, gc2);
+
+    // ================================================================ service (Task 4)
+    const svc = await import('../src/lib/focus/service');
+    const { recordQuoteReply } = await import('../src/lib/focus/quotes');
+    const { dayStartUtc, addDays, localDay } = await import('../src/lib/reports/manager/time');
+    const { FocusError, DISMISS_REASONS } = svc;
+    const TZ = 'Asia/Kolkata';
+    const F = await mk('svc');
+    extraTenants.push(F);
+    const FU = { f1: uid('f1'), f2: uid('f2'), f3: uid('f3'), fm: uid('fm'), fm2: uid('fm2'), fa: uid('fa') };
+    await db.insert(s.users).values(
+      Object.entries(FU).map(([k, id]) => ({ id, email: `${id}@example.test`, firstName: k.toUpperCase(), lastName: 'Zz' })),
+    );
+    await db.insert(s.memberships).values([
+      { tenantId: F, userId: FU.f1, role: 'member' as const, reportsToUserId: FU.fm },
+      { tenantId: F, userId: FU.f2, role: 'member' as const, reportsToUserId: FU.fm },
+      { tenantId: F, userId: FU.f3, role: 'member' as const },
+      { tenantId: F, userId: FU.fm, role: 'manager' as const },
+      { tenantId: F, userId: FU.fm2, role: 'manager' as const },
+      { tenantId: F, userId: FU.fa, role: 'admin' as const },
+    ]);
+    const actor = (k: keyof typeof FU) =>
+      ({ tenantId: F, userId: FU[k], role: k === 'fm' || k === 'fm2' ? 'manager' : k === 'fa' ? 'admin' : 'member' }) as const;
+    const rescored: string[] = [];
+    const deps = (t: Date) => ({ now: () => t, rescore: async (_t: string, dealId: string) => void rescored.push(dealId) });
+    const errCode = async (p: Promise<unknown>) => {
+      try {
+        await p;
+        return 'ok';
+      } catch (e) {
+        return e instanceof FocusError ? e.code : `other:${(e as Error).message}`;
+      }
+    };
+    const fco = ((await db.execute(
+      sql`INSERT INTO companies (tenant_id, name) VALUES (${F}, 'ZZ Acme') RETURNING id`,
+    )) as unknown as Array<{ id: string }>)[0]!.id;
+    const fdeal = (name: string, o: Parameters<typeof deal>[2] = {}) => deal(F, name, { owner: FU.f1, ...o });
+    const FD = {
+      snz: await fdeal('svc-snz', { stage: 'proposal', amount: 900000 }),
+      dn: await fdeal('svc-dn'),
+      dis: await fdeal('svc-dis', { stage: 'proposal' }),
+      q: await fdeal('svc-q', { stage: 'proposal' }),
+      ns: await fdeal('svc-ns'),
+      ns2: await fdeal('svc-ns2', { close: '2026-12-13' }),
+      ns3: await fdeal('svc-ns3', { close: '2026-12-13' }),
+      other: await fdeal('svc-other', { owner: FU.f2 }),
+      outside: await fdeal('svc-outside', { owner: FU.f3 }),
+    };
+    await db.execute(sql`UPDATE deals SET company_id = ${fco} WHERE id = ${FD.snz}`);
+    await db.execute(sql`UPDATE deals SET next_step = 'Call CFO' WHERE id = ${FD.ns3}`);
+    for (const id of [FD.snz, FD.dis, FD.q]) await activity(F, id, 'call_logged', ago(10));
+    const ftask = (dealId: string, due: string, title = 'ZZ follow up') =>
+      db.execute(sql`INSERT INTO tasks (tenant_id, title, status, due_date, entity_type, entity_id, created_by, assigned_user_id)
+        VALUES (${F}, ${title}, 'todo', ${due}, 'deal', ${dealId}, ${FU.f1}, ${FU.f1})`);
+    await ftask(FD.ns2, '2026-12-25', 'Later');
+    await ftask(FD.ns2, '2026-12-20', 'Send pricing');
+    const q1 = await quote(F, FD.q, { status: 'sent', sentAt: ago(6) });
+    const qDraftF = await quote(F, FD.ns, { status: 'draft' });
+    await generateForTenant(F, { now: at });
+
+    type FRow = { id: string; user_id: string; deal_id: string; type: string; status: string; snoozed_until: Date | string | null; dismiss_reason: string | null };
+    const frem = async (dealId: string) =>
+      (await db.execute(sql`SELECT id, user_id, deal_id, type::text, status::text, snoozed_until, dismiss_reason
+        FROM user_reminders WHERE tenant_id = ${F} AND deal_id = ${dealId}`)) as unknown as FRow[];
+    const fevents = async (event: string, dealId?: string) =>
+      (await db.execute(sql`SELECT reminder_id, deal_id, dismiss_reason, user_id FROM focus_events
+        WHERE tenant_id = ${F} AND event = ${event}::focus_event ${dealId ? sql`AND deal_id = ${dealId}` : sql``}`)) as unknown as Array<{
+        reminder_id: string; deal_id: string; dismiss_reason: string | null; user_id: string;
+      }>;
+    const MIN = 60_000;
+    const T = (ms: number) => new Date(NOW.getTime() + ms);
+    const ids = (rows: Array<{ dealId: string }>) => rows.map((r) => r.dealId);
+
+    // ------------------------------------------------------------ listToday mine
+    const l0 = await svc.listToday(actor('f1'), 'mine', deps(T(10 * MIN)));
+    const r0 = (id: string) => l0.rows.find((r) => r.dealId === id);
+    check(
+      'list mine: one row per own deal, nobody else\'s',
+      [FD.snz, FD.dn, FD.dis, FD.q, FD.ns, FD.ns3].every((d) => ids(l0.rows).includes(d)) &&
+        !ids(l0.rows).includes(FD.other) && !ids(l0.rows).includes(FD.outside) && l0.count === l0.rows.length,
+      ids(l0.rows),
+    );
+    check(
+      'list mine: deal summary, company, last activity days',
+      r0(FD.snz)?.name === 'ZZ svc-snz' && r0(FD.snz)?.companyName === 'ZZ Acme' && r0(FD.snz)?.lastActivityDays === 10 &&
+        r0(FD.snz)?.amountMinor === 900000 && r0(FD.snz)?.stage === 'proposal' && r0(FD.snz)?.ownerId === FU.f1,
+      r0(FD.snz),
+    );
+    check('list mine: next step = nearest open future task "title · DD Mon"', r0(FD.ns2)?.nextStep === 'Send pricing · 20 Dec', r0(FD.ns2));
+    check('list mine: next step falls back to deals.next_step', r0(FD.ns3)?.nextStep === 'Call CFO', r0(FD.ns3));
+    check('list mine: next step null when none', r0(FD.dn)?.nextStep === null, r0(FD.dn));
+    check('list mine: refreshedAt set', l0.refreshedAt instanceof Date, l0.refreshedAt);
+    const l0b = await svc.listToday(actor('f1'), 'mine', deps(T(11 * MIN)));
+    check('list mine: deterministic order', ids(l0b.rows).join() === ids(l0.rows).join());
+    check('countOpenDeals = distinct deals with an open reminder', (await svc.countOpenDeals(actor('f1'), deps(T(11 * MIN)))) === l0.rows.length);
+
+    // ------------------------------------------------------------ permissions
+    check('rep cannot act on another rep\'s deal (forbidden)', (await errCode(svc.actOnDeal(actor('f2'), FD.snz, { kind: 'done' }, deps(T(12 * MIN))))) === 'forbidden');
+    check('act on a deal with no reminders → not_found',
+      (await errCode(svc.actOnDeal(actor('f1'), '00000000-0000-4000-8000-000000000000', { kind: 'done' }, deps(T(12 * MIN))))) === 'not_found');
+    check('listToday(team) as member → forbidden', (await errCode(svc.listToday(actor('f1'), 'team', deps(T(12 * MIN))))) === 'forbidden');
+    check('dismiss with an unknown reason → validation',
+      (await errCode(svc.actOnDeal(actor('f1'), FD.dis, { kind: 'dismiss', reason: 'meh' as never }, deps(T(12 * MIN))))) === 'validation');
+    check('DISMISS_REASONS', DISMISS_REASONS.join() === 'not_relevant,already_handled,wrong_data,waiting_on_client');
+
+    // ------------------------------------------------------------ snooze / done / dismiss
+    await svc.actOnDeal(actor('f1'), FD.snz, { kind: 'snooze', until: '1d' }, deps(T(20 * MIN)));
+    const snzRows = (await frem(FD.snz)).filter((r) => r.status === 'snoozed');
+    check(
+      'snooze: every open reason on the deal snoozed until tenant-local 00:00 tomorrow',
+      snzRows.length === 2 && snzRows.every((r) => new Date(r.snoozed_until!).toISOString() === '2026-12-10T18:30:00.000Z'),
+      snzRows,
+    );
+    check('snooze: one focus_event per reminder', (await fevents('snoozed', FD.snz)).length === 2);
+    await svc.actOnDeal(actor('f1'), FD.dn, { kind: 'done' }, deps(T(20 * MIN)));
+    check('done: one focus_event per reminder', (await fevents('done', FD.dn)).length === (await frem(FD.dn)).length);
+    await svc.actOnDeal(actor('f1'), FD.dis, { kind: 'dismiss', reason: 'waiting_on_client' }, deps(T(20 * MIN)));
+    const disRows = await frem(FD.dis);
+    const disEv = await fevents('dismissed', FD.dis);
+    check(
+      'dismiss records the reason on every affected reminder and event',
+      disRows.length === 2 && disRows.every((r) => r.status === 'dismissed' && r.dismiss_reason === 'waiting_on_client') &&
+        disEv.length === 2 && disEv.every((e) => e.dismiss_reason === 'waiting_on_client' && e.user_id === FU.f1) &&
+        new Set(disEv.map((e) => e.reminder_id)).size === 2,
+      { disRows, disEv },
+    );
+    const l1 = await svc.listToday(actor('f1'), 'mine', deps(T(30 * MIN)));
+    check('snoozed / done / dismissed deals hidden', ![FD.snz, FD.dn, FD.dis].some((d) => ids(l1.rows).includes(d)), ids(l1.rows));
+    check('acting again on a hidden deal → not_found', (await errCode(svc.actOnDeal(actor('f1'), FD.dn, { kind: 'done' }, deps(T(31 * MIN))))) === 'not_found');
+
+    await ftask(FD.snz, '2026-12-20'); // no_next_step no longer true
+    const T1 = new Date(dayStartUtc('2026-12-11', TZ).getTime() + 10 * MIN);
+    const l2 = await svc.listToday(actor('f1'), 'mine', deps(T1));
+    const snzBack = l2.rows.find((r) => r.dealId === FD.snz);
+    check('snooze per deal returns only still-true reasons', snzBack?.reasons.map((x) => x.type).join() === 'warm_stale', snzBack);
+    check('done still hidden inside 3 days', !ids(l2.rows).includes(FD.dn));
+    check('dismiss holds while the condition still fires', !ids(l2.rows).includes(FD.dis));
+    const T3 = T(3 * DAY + 60 * MIN);
+    const l3 = await svc.listToday(actor('f1'), 'mine', deps(T3));
+    check('done returns after 3 days if still true', ids(l3.rows).includes(FD.dn), ids(l3.rows));
+    check('dismissed still hidden after 3 days while firing', !ids(l3.rows).includes(FD.dis));
+
+    // ------------------------------------------------------------ team view
+    const f2StateBefore = (await db.execute(sql`SELECT last_refreshed_at FROM user_focus_state WHERE tenant_id = ${F} AND user_id = ${FU.f2}`)) as unknown as Array<{ last_refreshed_at: Date | string }>;
+    const tm = await svc.listToday(actor('fm'), 'team', deps(T3));
+    const owners = new Set(tm.rows.map((r) => r.ownerId));
+    check(
+      'manager team view shows team reps only',
+      ids(tm.rows).includes(FD.other) && ids(tm.rows).includes(FD.dn) && !ids(tm.rows).includes(FD.outside) && !owners.has(FU.f3),
+      { owners: [...owners] },
+    );
+    check('team view: ownerName on rows', tm.rows.find((r) => r.dealId === FD.other)?.ownerName === 'F2 Zz', tm.rows.find((r) => r.dealId === FD.other));
+    check(
+      'team view: perRepRefreshedAt per rep',
+      !!tm.perRepRefreshedAt && tm.perRepRefreshedAt[FU.f1] instanceof Date && tm.perRepRefreshedAt[FU.f2] instanceof Date &&
+        !(FU.f3 in tm.perRepRefreshedAt),
+      tm.perRepRefreshedAt,
+    );
+    const f2StateAfter = (await db.execute(sql`SELECT last_refreshed_at FROM user_focus_state WHERE tenant_id = ${F} AND user_id = ${FU.f2}`)) as unknown as Array<{ last_refreshed_at: Date | string }>;
+    check('team view does not refresh reps', String(f2StateBefore[0]?.last_refreshed_at) === String(f2StateAfter[0]?.last_refreshed_at));
+    const tm2 = await svc.listToday(actor('fm2'), 'team', deps(T3));
+    check('manager with no reports falls back to whole tenant', ids(tm2.rows).includes(FD.outside) && ids(tm2.rows).includes(FD.other));
+    const ta = await svc.listToday(actor('fa'), 'team', deps(T3));
+    check('admin team view: whole tenant', ids(ta.rows).includes(FD.outside) && ids(ta.rows).includes(FD.dn));
+
+    // ------------------------------------------------------------ Client replied
+    const T4 = T(3 * DAY + 70 * MIN);
+    const before = (await frem(FD.q)).filter((r) => r.status === 'open').map((r) => r.type).sort().join();
+    check('quote deal starts with quote_unanswered + warm_stale', before === 'no_next_step,quote_unanswered,warm_stale', before);
+    check('recordQuoteReply by another rep → forbidden', (await errCode(recordQuoteReply(actor('f2'), q1, undefined, deps(T4)))) === 'forbidden');
+    check('recordQuoteReply note > 500 → validation', (await errCode(recordQuoteReply(actor('f1'), q1, 'x'.repeat(501), deps(T4)))) === 'validation');
+    check('recordQuoteReply on a draft quote → validation', (await errCode(recordQuoteReply(actor('f1'), qDraftF, undefined, deps(T4)))) === 'validation');
+    check('recordQuoteReply unknown quote → not_found',
+      (await errCode(recordQuoteReply(actor('f1'), '00000000-0000-4000-8000-000000000000', undefined, deps(T4)))) === 'not_found');
+    rescored.length = 0;
+    await recordQuoteReply(actor('f1'), q1, '  Client said yes on WhatsApp ', deps(T4));
+    const qrow = ((await db.execute(sql`SELECT reply_recorded_at, reply_recorded_by, reply_note FROM quotes WHERE id = ${q1}`)) as unknown as Array<{
+      reply_recorded_at: Date | string; reply_recorded_by: string; reply_note: string;
+    }>)[0];
+    check(
+      'recordQuoteReply sets the reply fields',
+      new Date(qrow!.reply_recorded_at).getTime() === T4.getTime() && qrow!.reply_recorded_by === FU.f1 && qrow!.reply_note === 'Client said yes on WhatsApp',
+      qrow,
+    );
+    const qlog = (await db.execute(sql`SELECT actor_user_id, metadata FROM activity_logs WHERE tenant_id = ${F} AND entity_type = 'deal'
+      AND entity_id = ${FD.q} AND action = 'automation_note'`)) as unknown as Array<{ actor_user_id: string; metadata: Record<string, unknown> }>;
+    check(
+      'recordQuoteReply records a deal activity',
+      qlog.length === 1 && qlog[0]!.metadata.kind === 'quote_reply_recorded' && qlog[0]!.metadata.quoteId === q1 &&
+        qlog[0]!.metadata.note === 'Client said yes on WhatsApp' && qlog[0]!.actor_user_id === FU.f1,
+      qlog,
+    );
+    const after = (await frem(FD.q)).filter((r) => r.status === 'open').map((r) => r.type).sort().join();
+    check('recordQuoteReply clears quote_unanswered and counts as activity (warm_stale cleared)', after === 'no_next_step', after);
+    check('recordQuoteReply queues a rescore', rescored.includes(FD.q), rescored);
+    check('recordQuoteReply twice → validation', (await errCode(recordQuoteReply(actor('f1'), q1, undefined, deps(T4)))) === 'validation');
+
+    await db.execute(sql`UPDATE quotes SET status = 'superseded' WHERE id = ${q1}`);
+    const q2 = await quote(F, FD.q, { status: 'sent', sentAt: T(3 * DAY + 2 * 60 * MIN), revision: 2 });
+    const T5 = T(9 * DAY + 3 * 60 * MIN);
+    await refreshForUser(F, FU.f1, { now: () => T5, force: true });
+    const qAgain = (await frem(FD.q)).filter((r) => r.status === 'open' && r.type === 'quote_unanswered');
+    check('a new sent revision fires again', qAgain.length === 1, await frem(FD.q));
+    check('recordQuoteReply by a rep outside the scope → forbidden', (await errCode(recordQuoteReply(actor('f3'), q2, undefined, deps(T5)))) === 'forbidden');
+    await recordQuoteReply(actor('fm'), q2, undefined, deps(T5));
+    check('manager can record a reply for a rep in scope (owner refreshed)',
+      (await frem(FD.q)).filter((r) => r.status === 'open' && r.type === 'quote_unanswered').length === 0);
+
+    // ------------------------------------------------------------ Set next step
+    const T6 = new Date(T5.getTime() + 10 * MIN);
+    const today6 = localDay(T6, TZ);
+    check('setNextStep with a past date → validation',
+      (await errCode(svc.setNextStep(actor('f1'), FD.ns, { text: 'Call', dueDate: addDays(today6, -1) }, deps(T6)))) === 'validation');
+    check('setNextStep empty text → validation',
+      (await errCode(svc.setNextStep(actor('f1'), FD.ns, { text: '   ', dueDate: today6 }, deps(T6)))) === 'validation');
+    check('setNextStep text > 200 → validation',
+      (await errCode(svc.setNextStep(actor('f1'), FD.ns, { text: 'x'.repeat(201), dueDate: today6 }, deps(T6)))) === 'validation');
+    check('setNextStep bad date → validation',
+      (await errCode(svc.setNextStep(actor('f1'), FD.ns, { text: 'Call', dueDate: '2026-02-30' }, deps(T6)))) === 'validation');
+    check('setNextStep by another rep → forbidden',
+      (await errCode(svc.setNextStep(actor('f2'), FD.ns, { text: 'Call', dueDate: today6 }, deps(T6)))) === 'forbidden');
+    check('setNextStep unknown deal → not_found',
+      (await errCode(svc.setNextStep(actor('f1'), '00000000-0000-4000-8000-000000000000', { text: 'Call', dueDate: today6 }, deps(T6)))) === 'not_found');
+    check('ns has no_next_step before', (await frem(FD.ns)).some((r) => r.status === 'open' && r.type === 'no_next_step'));
+    rescored.length = 0;
+    const due6 = addDays(today6, 2);
+    await svc.setNextStep(actor('f1'), FD.ns, { text: '  Call the CFO  ', dueDate: due6 }, deps(T6));
+    const nsTask = (await db.execute(sql`SELECT type::text, status::text, title, due_date::text AS due, assigned_user_id, created_by
+      FROM tasks WHERE tenant_id = ${F} AND entity_type = 'deal' AND entity_id = ${FD.ns}`)) as unknown as Array<Record<string, string>>;
+    check(
+      'setNextStep creates a followup task for the deal owner',
+      nsTask.length === 1 && nsTask[0]!.type === 'followup' && nsTask[0]!.status === 'todo' && nsTask[0]!.title === 'Call the CFO' &&
+        nsTask[0]!.due === due6 && nsTask[0]!.assigned_user_id === FU.f1 && nsTask[0]!.created_by === FU.f1,
+      nsTask,
+    );
+    const nsDeal = (await db.execute(sql`SELECT next_step FROM deals WHERE id = ${FD.ns}`)) as unknown as Array<{ next_step: string }>;
+    check('setNextStep updates deals.next_step', nsDeal[0]?.next_step === 'Call the CFO', nsDeal);
+    check('setNextStep resolves no_next_step', !(await frem(FD.ns)).some((r) => r.status === 'open' && r.type === 'no_next_step'), await frem(FD.ns));
+    check('setNextStep records an actioned event', (await fevents('actioned', FD.ns)).length >= 1);
+    check('setNextStep queues a rescore', rescored.includes(FD.ns), rescored);
+    await svc.setNextStep(actor('fm'), FD.ns3, { text: 'Visit plant', dueDate: today6 }, deps(T6));
+    const ns3Task = (await db.execute(sql`SELECT assigned_user_id, created_by FROM tasks WHERE tenant_id = ${F} AND entity_id = ${FD.ns3}`)) as unknown as Array<Record<string, string>>;
+    check('manager setNextStep on a rep\'s deal: assigned to the owner', ns3Task.length === 1 && ns3Task[0]!.assigned_user_id === FU.f1 && ns3Task[0]!.created_by === FU.fm, ns3Task);
+
+    // ------------------------------------------------------------ first visit of the day
+    const T7 = new Date(T6.getTime() + 10 * MIN);
+    check('shouldAutoOpen true on the first visit', (await svc.shouldAutoOpen(actor('f1'), deps(T7))) === true);
+    check('markPanelShown: first show today → true', (await svc.markPanelShown(actor('f1'), deps(T7))) === true);
+    check('shouldAutoOpen false after markPanelShown the same local day', (await svc.shouldAutoOpen(actor('f1'), deps(new Date(T7.getTime() + MIN)))) === false);
+    check('markPanelShown again the same day → false', (await svc.markPanelShown(actor('f1'), deps(new Date(T7.getTime() + 2 * MIN)))) === false);
+    check('one shown event for the day', (await fevents('shown')).filter((e) => e.user_id === FU.f1).length === 1);
+    const nextDay = new Date(dayStartUtc(addDays(localDay(T7, TZ), 1), TZ).getTime() + 60 * MIN);
+    check('shouldAutoOpen true again the next local day', (await svc.shouldAutoOpen(actor('f1'), deps(nextDay))) === true);
+    check('shouldAutoOpen false with no open deals', (await svc.shouldAutoOpen(actor('fa'), deps(nextDay))) === false);
   } finally {
     await db.execute(sql`DELETE FROM tenants WHERE id IN (${A}, ${B})`);
     for (const x of extraTenants) await db.execute(sql`DELETE FROM tenants WHERE id = ${x}`);

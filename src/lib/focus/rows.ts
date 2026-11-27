@@ -95,9 +95,13 @@ export function toDealRows(
     });
   }
 
+  const cmp = (x: string, y: string) => (x < y ? -1 : x > y ? 1 : 0);
+  // Deterministic: urgency, value desc, then deal name, then id.
   return rows.sort(
     (a, b) =>
       TYPE_ORDER.indexOf(a.topType) - TYPE_ORDER.indexOf(b.topType) ||
-      (b.amountMinor ?? 0) - (a.amountMinor ?? 0),
+      (b.amountMinor ?? 0) - (a.amountMinor ?? 0) ||
+      cmp(a.name, b.name) ||
+      cmp(a.dealId, b.dealId),
   );
 }

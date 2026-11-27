@@ -133,6 +133,12 @@ function main() {
   check('rows: ordered by top type then amount', rows.map((r) => r.dealId).join() === 'c,b,a', rows.map((r) => r.dealId));
   check('rows: ignores non-open reminders', rows.find((r) => r.dealId === 'b')?.reasons.length === 1);
   check('rows: topType', rows[0].topType === 'overdue_followup');
+  // tiebreak: same top type and amount → deal name, then id (input order must not matter)
+  const tieDeals = new Map([sum('z2', 'Beta', 500), sum('z1', 'Beta', 500), sum('y', 'Alpha', 500), sum('x', 'Gamma', 500)]);
+  const tieIn = [rem('x', 'no_next_step'), rem('z2', 'no_next_step'), rem('z1', 'no_next_step'), rem('y', 'no_next_step')];
+  const tie1 = toDealRows(tieIn, tieDeals).map((r) => r.dealId).join();
+  const tie2 = toDealRows([...tieIn].reverse(), tieDeals).map((r) => r.dealId).join();
+  check('rows: tiebreak by deal name then id', tie1 === 'y,z1,z2,x' && tie2 === tie1, { tie1, tie2 });
   check('copy overdue 1', reasonText('overdue_followup', { title: 'Call', daysOverdue: 1 }) === 'Task "Call" overdue by 1 day');
   check('copy overdue 3', reasonText('overdue_followup', { title: 'Call', daysOverdue: 3 }) === 'Task "Call" overdue by 3 days');
   check('copy closing in', reasonText('closing_soon', { daysUntil: 1 }) === 'Close date in 1 day' && reasonText('closing_soon', { daysUntil: 5 }) === 'Close date in 5 days');
