@@ -52,6 +52,7 @@ async function main() {
   const uid = (n: string) => `zz_focus_${n}_${stamp}`;
   const U = { r1: uid('r1'), r2: uid('r2'), susp: uid('susp'), ghost: uid('ghost'), b1: uid('b1') };
 
+  const extraTenants: string[] = [];
   try {
     await db.insert(s.users).values(
       Object.entries(U).map(([k, id]) => ({ id, email: `${id}@example.test`, firstName: k.toUpperCase(), lastName: 'Zz' })),
@@ -127,6 +128,19 @@ async function main() {
       qDraft: await deal(A, 'qdraft'),
       qOld: await deal(A, 'qold'),
       deleted: await deal(A, 'deleted'),
+      // one warm deal per real-activity source, each source the only (and newest) row on its deal
+      srcTask: await deal(A, 'src-task', { stage: 'proposal' }),
+      srcNote: await deal(A, 'src-note', { stage: 'proposal' }),
+      srcCall: await deal(A, 'src-call', { stage: 'proposal' }),
+      srcSent: await deal(A, 'src-sent', { stage: 'proposal' }),
+      srcSynced: await deal(A, 'src-synced', { stage: 'proposal' }),
+      srcReply: await deal(A, 'src-reply', { stage: 'proposal' }),
+      srcOther: await deal(A, 'src-other', { stage: 'proposal' }),
+      srcMeetLog: await deal(A, 'src-meetlog', { stage: 'proposal' }),
+      srcCheckout: await deal(A, 'src-checkout', { stage: 'proposal' }),
+      qMeetLog: await deal(A, 'q-meetlog'),
+      qCheckout: await deal(A, 'q-checkout'),
+      qLocal: await deal(A, 'q-local'),
     };
     await db.execute(sql`UPDATE deals SET deleted_at = ${ts(ago(1))} WHERE id = ${D.deleted}`);
     const bDeal = await deal(B, 'b-nonext', { owner: U.b1 });
@@ -149,7 +163,29 @@ async function main() {
     await db.execute(sql`INSERT INTO meetings (tenant_id, deal_id, owner_id, title, start_at, end_at, status)
       VALUES (${A}, ${D.noNext}, ${U.r1}, 'ZZ cancelled', ${ts(new Date(NOW.getTime() + DAY))}, ${ts(new Date(NOW.getTime() + DAY + 3_600_000))}, 'cancelled')`);
 
+    const checkedOut = (dealId: string, at: Date) =>
+      db.execute(sql`INSERT INTO meetings (tenant_id, deal_id, owner_id, title, start_at, end_at, status, checked_in_at, checked_out_at)
+        VALUES (${A}, ${dealId}, ${U.r1}, 'ZZ done visit', ${ts(new Date(at.getTime() - 3_600_000))}, ${ts(at)}, 'checked_out',
+                ${ts(new Date(at.getTime() - 3_600_000))}, ${ts(at)})`);
+    await task(A, D.srcTask, '2026-11-01', 'completed', ago(2));
+    await db.execute(sql`INSERT INTO notes (tenant_id, body, author_user_id, entity_type, entity_id, created_at)
+      VALUES (${A}, 'ZZ note', ${U.r1}, 'deal', ${D.srcNote}, ${ts(ago(2))})`);
+    await activity(A, D.srcCall, 'call_logged', ago(2));
+    await activity(A, D.srcSent, 'email_sent', ago(2));
+    await activity(A, D.srcSynced, 'email_synced', ago(2), { direction: 'outbound' });
+    await activity(A, D.srcReply, 'automation_note', ago(2), { kind: 'quote_reply_recorded' });
+    await activity(A, D.srcOther, 'automation_note', ago(2), { kind: 'something_else' }); // not activity
+    await activity(A, D.srcMeetLog, 'meeting_logged', ago(2));
+    await checkedOut(D.srcCheckout, ago(2));
+
     await quote(A, D.quote, { status: 'sent', sentAt: ago(6) });
+    await quote(A, D.qMeetLog, { status: 'sent', sentAt: ago(6) });
+    await activity(A, D.qMeetLog, 'meeting_logged', ago(3));
+    await quote(A, D.qCheckout, { status: 'sent', sentAt: ago(6) });
+    await checkedOut(D.qCheckout, ago(3));
+    // sent 2026-12-04 11:30 IST; a meeting logged for that (tenant-local) date = local noon, after the send
+    await quote(A, D.qLocal, { status: 'sent', sentAt: ago(6) });
+    await activity(A, D.qLocal, 'meeting_logged', ago(1), { occurredAt: '2026-12-04' });
     await quote(A, D.qEmail, { status: 'sent', sentAt: ago(6) });
     await db.execute(sql`INSERT INTO email_messages (tenant_id, actor_user_id, provider, direction, status, subject, text_body, sender,
         entity_type, entity_id, sent_at)
@@ -205,21 +241,41 @@ async function main() {
     );
 
     // ------------------------------------------------------------ activity helper
-    const act = await inT(A, (tx) => loadActivity(tx, A, [D.warm, D.quiet, D.occurred, D.badOcc, D.qEmail, D.qCall, D.noNext]));
+    const SRC = [D.srcTask, D.srcNote, D.srcCall, D.srcSent, D.srcSynced, D.srcReply, D.srcMeetLog, D.srcCheckout];
+    const act = await inT(A, (tx) =>
+      loadActivity(tx, A, [D.warm, D.quiet, D.occurred, D.badOcc, D.qEmail, D.qCall, D.noNext, D.srcOther, D.qMeetLog, D.qCheckout, D.qLocal, ...SRC], 'Asia/Kolkata'),
+    );
     const near = (d: Date | null | undefined, want: Date) => !!d && Math.abs(d.getTime() - want.getTime()) < 1000;
     check('activity: call_logged counts; stage_changed does not', near(act.get(D.warm)?.lastActivityAt, ago(10)), act.get(D.warm));
     check('activity: notes/completed tasks count', near(act.get(D.quiet)?.lastActivityAt, ago(1)), act.get(D.quiet));
     check(
       'activity: metadata.occurredAt used',
-      act.get(D.occurred)?.lastActivityAt?.toISOString() === '2026-11-30T00:00:00.000Z',
+      act.get(D.occurred)?.lastActivityAt?.toISOString() === '2026-11-30T06:30:00.000Z', // tenant-local noon
       act.get(D.occurred),
     );
     check('activity: invalid occurredAt falls back to created_at', near(act.get(D.badOcc)?.lastActivityAt, ago(1)), act.get(D.badOcc));
     check('activity: inbound email', near(act.get(D.qEmail)?.lastInboundAt, ago(2)), act.get(D.qEmail));
     check('activity: inbound call', near(act.get(D.qCall)?.lastInboundAt, ago(3)), act.get(D.qCall));
+    const srcNames = ['completed task', 'note', 'call_logged', 'email_sent', 'email_synced', 'quote reply recorded', 'meeting_logged', 'checked-out Field Meeting'];
+    SRC.forEach((id, i) => check(`activity source counts: ${srcNames[i]}`, near(act.get(id)?.lastActivityAt, ago(2)), act.get(id)));
+    check('activity: other automation_note is not activity', !act.get(D.srcOther)?.lastActivityAt, act.get(D.srcOther));
+    check('inbound: meeting_logged', near(act.get(D.qMeetLog)?.lastInboundAt, ago(3)), act.get(D.qMeetLog));
+    check('inbound: checked-out Field Meeting', near(act.get(D.qCheckout)?.lastInboundAt, ago(3)), act.get(D.qCheckout));
+    check(
+      'inbound: date-only occurredAt is tenant-local noon',
+      act.get(D.qLocal)?.lastInboundAt?.toISOString() === '2026-12-04T06:30:00.000Z',
+      act.get(D.qLocal),
+    );
     const none = act.get(D.noNext);
     check('activity: deal with nothing', !none || (none.lastActivityAt === null && none.lastInboundAt === null), none);
-    const empty = await inT(A, (tx) => loadActivity(tx, A, []));
+    const empty = await inT(A, (tx) => loadActivity(tx, A, [], 'Asia/Kolkata'));
+    let badId = false;
+    try {
+      await inT(A, (tx) => loadActivity(tx, A, ["x'}"], 'Asia/Kolkata'));
+    } catch {
+      badId = true;
+    }
+    check('activity: non-uuid ids are rejected', badId);
     check('activity: empty input', empty.size === 0);
 
     // ------------------------------------------------------------ first generation
@@ -230,6 +286,11 @@ async function main() {
     await expectTypes('warm_stale fires (stage_changed ignored)', D.warm, ['warm_stale', 'no_next_step']);
     await expectTypes('quote_unanswered fires', D.quote, ['quote_unanswered', 'no_next_step']);
     await expectTypes('no_next_step fires (cancelled meeting ignored)', D.noNext, ['no_next_step']);
+    for (const [i, id] of SRC.entries()) await expectTypes(`${srcNames[i]} keeps a warm deal fresh`, id, ['no_next_step']);
+    await expectTypes('other automation_note: warm deal still stale', D.srcOther, ['warm_stale', 'no_next_step']);
+    await expectTypes('meeting_logged after send answers quote', D.qMeetLog, ['no_next_step']);
+    await expectTypes('checked-out Field Meeting after send answers quote', D.qCheckout, ['no_next_step']);
+    await expectTypes('meeting logged for the send date (local noon) answers quote', D.qLocal, ['no_next_step']);
     await expectTypes('future task + recent activity: nothing', D.quiet, []);
     await expectTypes('hold deal: nothing', D.hold, []);
     await expectTypes('lost deal: nothing', D.lost, []);
@@ -340,9 +401,32 @@ async function main() {
       gb.created === 1 && bAfter.length === 1 && bAfter[0]!.deal_id === bDeal && (await reminders(A)).length === aCount,
       { gb, bAfter },
     );
-    check('refreshForUser for a user of another tenant finds nothing', (await liveTypes(A, bDeal, U.b1)) === '');
+    const bRan = await refreshForUser(A, U.b1, { now: at, force: true });
+    const b1InA = (await reminders(A)).filter((r) => r.user_id === U.b1);
+    const b1StateInA = (await db.execute(
+      sql`SELECT 1 FROM user_focus_state WHERE tenant_id = ${A} AND user_id = ${U.b1}`,
+    )) as unknown as unknown[];
+    check(
+      'refreshForUser(A, user of B) writes nothing in A and leaves B alone',
+      bRan === true && b1InA.length === 0 && b1StateInA.length === 0 && (await reminders(B)).length === 1,
+      { bRan, b1InA, b1StateInA: b1StateInA.length },
+    );
+
+    // ------------------------------------------------------------ bulk: past the 65,535 bind-param limit
+    const C = await mk('c');
+    extraTenants.push(C);
+    await db.insert(s.memberships).values({ tenantId: C, userId: U.b1, role: 'member' as const });
+    const BULK = 9000;
+    await db.execute(sql`INSERT INTO deals (tenant_id, name, stage, owner_id, created_at)
+      SELECT ${C}, 'ZZ bulk ' || g, 'qualified', ${U.b1}, ${ts(ago(30))} FROM generate_series(1, ${BULK}) g`);
+    const gc = await generateForTenant(C, { now: at });
+    check(`bulk: ${BULK} reminders created in one run (chunked)`, gc.created === BULK, gc);
+    await db.execute(sql`UPDATE deals SET stage = 'hold' WHERE tenant_id = ${C}`);
+    const gc2 = await generateForTenant(C, { now: at });
+    check(`bulk: ${BULK} reminders resolved in one run`, gc2.resolved === BULK && gc2.created === 0, gc2);
   } finally {
     await db.execute(sql`DELETE FROM tenants WHERE id IN (${A}, ${B})`);
+    for (const x of extraTenants) await db.execute(sql`DELETE FROM tenants WHERE id = ${x}`);
     await db.execute(sql`DELETE FROM users WHERE id LIKE ${`zz_focus_%_${stamp}`}`);
   }
 

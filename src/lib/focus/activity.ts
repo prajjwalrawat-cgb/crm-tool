@@ -1,6 +1,6 @@
 import 'server-only';
 
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 
 import type { DbExecutor } from '@/lib/db-context';
 
@@ -12,8 +12,8 @@ import type { DbExecutor } from '@/lib/db-context';
  *   - activity_logs `call_logged`, `meeting_logged` (includes Field Meeting
  *     check-out), `email_sent`, `email_synced`, and the "Quote reply recorded"
  *     note (`automation_note` with metadata.kind = 'quote_reply_recorded');
- *     timed at metadata.occurredAt when it is a valid timestamp, never later
- *     than the row's created_at;
+ *     timed at metadata.occurredAt when it is a valid date/timestamp (a bare
+ *     date = tenant-local noon), never later than the row's created_at;
  *   - completed tasks on the deal (completed_at);
  *   - notes on the deal (created_at);
  *   - checked-out Field Meetings on the deal (checked_out_at).
@@ -26,20 +26,48 @@ import type { DbExecutor } from '@/lib/db-context';
  */
 export type DealActivity = { lastActivityAt: Date | null; lastInboundAt: Date | null };
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * `ids` as ONE bound array parameter (`$n::uuid[]` / `$n::text[]`), so any
+ * number of ids costs a single bind parameter. Every id is validated first, so
+ * the array literal can only ever hold canonical UUIDs.
+ */
+export function uuidArrayParam(ids: string[], as: 'uuid' | 'text' = 'uuid'): SQL {
+  for (const id of ids) {
+    if (!UUID_RE.test(id)) throw new Error(`not a uuid: ${JSON.stringify(id)}`);
+  }
+  const literal = `{${ids.join(',')}}`;
+  return as === 'uuid' ? sql`${literal}::uuid[]` : sql`${literal}::text[]`;
+}
+
+const OCC = sql.raw(`(al.metadata->>'occurredAt')`);
+
 /**
  * `metadata->>'occurredAt'` as timestamptz, or NULL when it is missing or not
  * a valid ISO date/timestamp. Nested CASEs guarantee the cast only runs on a
  * string that cannot fail it: the regex bounds every field, and the date part
  * is round-tripped through overflow-safe arithmetic (catches 2026-02-30).
+ *
+ * A date-only value ('YYYY-MM-DD', what the deal page and Ask Mira write) is
+ * read as tenant-local noon; a timestamp without an offset as tenant-local
+ * time; a timestamp with Z / an offset as given.
  */
-const OCCURRED_AT = sql.raw(`
-  CASE WHEN al.metadata->>'occurredAt' ~ '^[12][0-9]{3}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])([T ]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\\.[0-9]{1,6})?)?(Z|[+-](0[0-9]|1[0-4])(:?[0-5][0-9])?)?)?$'
+function occurredAt(tz: string): SQL {
+  return sql`
+  CASE WHEN ${OCC} ~ ${sql.raw(
+    `'^[12][0-9]{3}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])([T ]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9]([.][0-9]{1,6})?)?(Z|[+-](0[0-9]|1[0-4])(:?[0-5][0-9])?)?)?$'`,
+  )}
   THEN CASE WHEN to_char(
-      (substr(al.metadata->>'occurredAt', 1, 8) || '01')::date
-        + (substr(al.metadata->>'occurredAt', 9, 2)::int - 1),
-      'YYYY-MM-DD') = substr(al.metadata->>'occurredAt', 1, 10)
-    THEN (al.metadata->>'occurredAt')::timestamptz END
-  END`);
+      (substr(${OCC}, 1, 8) || '01')::date + (substr(${OCC}, 9, 2)::int - 1),
+      'YYYY-MM-DD') = substr(${OCC}, 1, 10)
+    THEN CASE
+      WHEN length(${OCC}) = 10 THEN ((${OCC})::date + time '12:00') AT TIME ZONE ${tz}
+      WHEN substr(${OCC}, 11) ~ '(Z|[+-][0-9]{2}(:?[0-9]{2})?)$' THEN (${OCC})::timestamptz
+      ELSE (${OCC})::timestamp AT TIME ZONE ${tz}
+    END END
+  END`;
+}
 
 const toDate = (v: Date | string | null): Date | null => (v === null ? null : v instanceof Date ? v : new Date(v));
 
@@ -48,16 +76,18 @@ export async function loadActivity(
   tx: DbExecutor,
   tenantId: string,
   dealIds: string[],
+  /** Tenant timezone: date-only / offset-less occurredAt values are tenant-local. */
+  tz: string,
 ): Promise<Map<string, DealActivity>> {
   const out = new Map<string, DealActivity>();
   if (dealIds.length === 0) return out;
-  const ids = sql`${`{${dealIds.join(',')}}`}::uuid[]`;
-  const textIds = sql`${`{${dealIds.join(',')}}`}::text[]`;
+  const ids = uuidArrayParam(dealIds);
+  const textIds = uuidArrayParam(dealIds, 'text');
 
   const rows = (await tx.execute(sql`
     WITH src AS (
       SELECT al.entity_id AS deal_id,
-             LEAST(COALESCE(${OCCURRED_AT}, al.created_at), al.created_at) AS at,
+             LEAST(COALESCE(${occurredAt(tz)}, al.created_at), al.created_at) AS at,
              (al.action = 'meeting_logged') AS inbound,
              true AS real
       FROM activity_logs al

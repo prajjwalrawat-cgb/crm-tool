@@ -110,7 +110,9 @@ async function plan(tx: Tx, tenantId: string, userIds: string[] | null, now: Dat
     existingByUser.set(userId, list);
   }
 
-  const users = [...new Set([...activeIds, ...existingByUser.keys(), ...(userIds ?? [])])];
+  // Active members plus anyone holding reminders (so a departed user's resolve). A
+  // requested user who is neither gets nothing written, not even focus state.
+  const users = [...new Set([...activeIds, ...existingByUser.keys()])];
   const out: Plan = { users, create: [], resolve: [], reopen: [], updateDetails: [] };
   for (const userId of users) {
     const diff = diffReminders(existingByUser.get(userId) ?? [], firedByUser.get(userId) ?? [], now);
@@ -122,85 +124,96 @@ async function plan(tx: Tx, tenantId: string, userIds: string[] | null, now: Dat
   return out;
 }
 
+/** Rows per statement: keeps every statement far below Postgres' 65,535 bind parameters. */
+const CHUNK = 500;
+function chunks<T>(xs: T[]): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < xs.length; i += CHUNK) out.push(xs.slice(i, i + CHUNK));
+  return out;
+}
+
 /**
- * Write phase, one transaction. Each statement re-checks the status it expects
- * so a user action that landed between the read and the write is not undone.
+ * Write phase, one transaction (statements chunked inside it). Each statement
+ * re-checks the state it expects so a user action, or a concurrent run, that
+ * landed between the read and the write is not undone:
+ *   - insert skips a (user, deal, type) that is live (partial unique) or that
+ *     the user dismissed, or marked done within the last 3 days;
+ *   - resolve / reopen / details only touch rows still in the expected status.
  */
 async function apply(tx: Tx, tenantId: string, p: Plan, now: Date): Promise<Omit<GenerateResult, 'users'>> {
   let created = 0;
   let resolved = 0;
   let reopened = 0;
+  const nowTs = sql`${now.toISOString()}::timestamptz`;
+  const doneCutoff = sql`${new Date(now.getTime() - DONE_LOOKBACK_MS).toISOString()}::timestamptz`;
 
-  if (p.create.length > 0) {
-    const ins = await tx
-      .insert(userReminders)
-      .values(
-        p.create.map((c) => ({
-          tenantId,
-          userId: c.userId,
-          dealId: c.dealId,
-          type: c.type,
-          status: 'open' as const,
-          details: c.details,
-          createdAt: now,
-          updatedAt: now,
-        })),
+  for (const part of chunks(p.create)) {
+    const values = sql.join(
+      part.map((c) => sql`(${c.userId}, ${c.dealId}::uuid, ${c.type}::reminder_type, ${JSON.stringify(c.details)}::jsonb)`),
+      sql`, `,
+    );
+    const ins = (await tx.execute(sql`
+      INSERT INTO user_reminders (tenant_id, user_id, deal_id, type, status, details, created_at, updated_at)
+      SELECT ${tenantId}::uuid, v.user_id, v.deal_id, v.type, 'open', v.details, ${nowTs}, ${nowTs}
+      FROM (VALUES ${values}) AS v(user_id, deal_id, type, details)
+      WHERE NOT EXISTS (
+        SELECT 1 FROM user_reminders x
+        WHERE x.tenant_id = ${tenantId}::uuid AND x.user_id = v.user_id AND x.deal_id = v.deal_id AND x.type = v.type
+          AND (x.status = 'dismissed' OR (x.status = 'done' AND x.updated_at > ${doneCutoff}))
       )
-      .onConflictDoNothing({
-        target: [userReminders.tenantId, userReminders.userId, userReminders.dealId, userReminders.type],
-        where: sql`status IN ('open', 'snoozed')`,
-      })
-      .returning({ id: userReminders.id });
-    created = ins.length;
+      ON CONFLICT (tenant_id, user_id, deal_id, type) WHERE status IN ('open', 'snoozed') DO NOTHING
+      RETURNING id
+    `)) as unknown as Array<{ id: string }>;
+    created += ins.length;
   }
 
-  if (p.resolve.length > 0) {
+  for (const ids of chunks(p.resolve)) {
     const r = await tx
       .update(userReminders)
       .set({ status: 'resolved', resolvedAt: now, updatedAt: now })
       .where(
         and(
           eq(userReminders.tenantId, tenantId),
-          inArray(userReminders.id, p.resolve),
+          inArray(userReminders.id, ids),
           inArray(userReminders.status, ['open', 'snoozed', 'dismissed']),
         ),
       )
       .returning({ id: userReminders.id });
-    resolved = r.length;
+    resolved += r.length;
   }
 
-  if (p.reopen.length > 0) {
+  for (const ids of chunks(p.reopen)) {
     const r = await tx
       .update(userReminders)
       .set({ status: 'open', snoozedUntil: null, updatedAt: now })
       .where(
         and(
           eq(userReminders.tenantId, tenantId),
-          inArray(userReminders.id, p.reopen),
+          inArray(userReminders.id, ids),
           eq(userReminders.status, 'snoozed'),
-          sql`${userReminders.snoozedUntil} <= ${now.toISOString()}::timestamptz`,
+          sql`${userReminders.snoozedUntil} <= ${nowTs}`,
         ),
       )
       .returning({ id: userReminders.id });
-    reopened = r.length;
+    reopened += r.length;
   }
 
-  if (p.updateDetails.length > 0) {
+  for (const part of chunks(p.updateDetails)) {
     const values = sql.join(
-      p.updateDetails.map((u) => sql`(${u.id}::uuid, ${JSON.stringify(u.details)}::jsonb)`),
+      part.map((u) => sql`(${u.id}::uuid, ${JSON.stringify(u.details)}::jsonb)`),
       sql`, `,
     );
     await tx.execute(sql`
-      UPDATE user_reminders r SET details = v.details, updated_at = ${now.toISOString()}::timestamptz
+      UPDATE user_reminders r SET details = v.details, updated_at = ${nowTs}
       FROM (VALUES ${values}) AS v(id, details)
       WHERE r.id = v.id AND r.tenant_id = ${tenantId}::uuid AND r.status IN ('open', 'snoozed')
     `);
   }
 
-  if (p.users.length > 0) {
+  for (const users of chunks(p.users)) {
     await tx
       .insert(userFocusState)
-      .values(p.users.map((userId) => ({ tenantId, userId, lastRefreshedAt: now })))
+      .values(users.map((userId) => ({ tenantId, userId, lastRefreshedAt: now })))
       .onConflictDoUpdate({
         target: [userFocusState.tenantId, userFocusState.userId],
         set: { lastRefreshedAt: now },

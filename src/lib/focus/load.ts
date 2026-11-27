@@ -7,7 +7,7 @@ import type { DealStage } from '@/db/schema/enums';
 import type { DbExecutor } from '@/lib/db-context';
 import { resolveStageProbabilities } from '@/lib/deals/stage-probability';
 
-import { loadActivity } from './activity';
+import { loadActivity, uuidArrayParam } from './activity';
 import type { DealFacts } from './types';
 
 /** Open stages that can get reminders. Leads only with include_leads; hold / won / lost never. */
@@ -20,15 +20,13 @@ export type LoadDealFactsOpts = {
 };
 
 const toDate = (v: Date | string): Date => (v instanceof Date ? v : new Date(v));
-const uuidArray = (ids: string[]) => sql`${`{${ids.join(',')}}`}::uuid[]`;
 
 /**
  * Everything the rules need for the eligible deals, in a fixed number of
  * batched queries (no per-deal loops). Eligible = not deleted, owner set,
  * stage in {@link FOCUS_STAGES} (+ lead when `includeLeads`).
  *
- * `tz` is accepted for date-sensitive callers; all date columns used here are
- * plain DATEs compared against the tenant-local today by the rules.
+ * `tz` is the tenant timezone (date-only activity times are tenant-local).
  */
 export async function loadDealFacts(
   tx: DbExecutor,
@@ -37,7 +35,6 @@ export async function loadDealFacts(
   now: Date,
   tz: string,
 ): Promise<DealFacts[]> {
-  void tz;
   if (opts.ownerIds !== null && opts.ownerIds.length === 0) return [];
   const stages: DealStage[] = opts.includeLeads ? ['lead', ...FOCUS_STAGES] : FOCUS_STAGES;
 
@@ -73,7 +70,7 @@ export async function loadDealFacts(
   const dealIds = dealRows.map((d) => d.id);
 
   // Sequential on purpose: one transaction = one connection.
-  const activity = await loadActivity(tx, tenantId, dealIds);
+  const activity = await loadActivity(tx, tenantId, dealIds, tz);
   const taskRows = await tx
     .select({ id: tasks.id, dealId: tasks.entityId, title: tasks.title, dueDate: tasks.dueDate })
     .from(tasks)
@@ -81,7 +78,8 @@ export async function loadDealFacts(
       and(
         eq(tasks.tenantId, tenantId),
         eq(tasks.entityType, 'deal'),
-        inArray(tasks.entityId, dealIds),
+        // one bound array param, however many deals (no 65k bind-param limit)
+        sql`${tasks.entityId} = ANY(${uuidArrayParam(dealIds)})`,
         inArray(tasks.status, ['todo', 'in_progress']),
         isNull(tasks.deletedAt),
       ),
@@ -89,7 +87,7 @@ export async function loadDealFacts(
   const meetingRows = (await tx.execute(sql`
       SELECT DISTINCT deal_id::text AS deal_id
       FROM meetings
-      WHERE tenant_id = ${tenantId}::uuid AND deal_id = ANY(${uuidArray(dealIds)})
+      WHERE tenant_id = ${tenantId}::uuid AND deal_id = ANY(${uuidArrayParam(dealIds)})
         AND start_at >= ${now.toISOString()}::timestamptz AND status <> 'cancelled'
     `)) as unknown as Array<{ deal_id: string }>;
   // Latest non-superseded quote per deal, preferring the latest SENT one over a later draft.
@@ -97,7 +95,7 @@ export async function loadDealFacts(
       SELECT DISTINCT ON (deal_id) deal_id::text AS deal_id, id::text AS id, status::text AS status,
              sent_at, reply_recorded_at
       FROM quotes
-      WHERE tenant_id = ${tenantId}::uuid AND deal_id = ANY(${uuidArray(dealIds)}) AND status <> 'superseded'
+      WHERE tenant_id = ${tenantId}::uuid AND deal_id = ANY(${uuidArrayParam(dealIds)}) AND status <> 'superseded'
       ORDER BY deal_id, (status = 'sent') DESC, sent_at DESC NULLS LAST, revision DESC, created_at DESC
     `)) as unknown as Array<{
     deal_id: string;
