@@ -217,3 +217,16 @@ File layout inside `src/lib/focus/`, query shapes, component structure, exact co
   lifecycle stay per (deal, type), so a reason that still holds later comes back on its own per the lifecycle rules.
 - Dismiss reason applies to every reminder it closes. `focus_events` records one event per reminder affected.
 - The manager team view uses the same per-deal rows, with the rep's name.
+
+## Quote replies without Gmail sync — "Client replied" (user-approved direction, 2026-11-27)
+
+Without Gmail sync Saleinx cannot see client emails, so `quote_unanswered` would keep firing after a reply by email or
+WhatsApp. Add to Phase 1:
+- `quotes.reply_recorded_at timestamptz` + `reply_recorded_by text` + `reply_note text` (nullable; in migration 0083).
+- A "Client replied" action on the `quote_unanswered` reason in the Focus panel and on the quote (deal quotes list /
+  quote page): sets those columns on the deal's latest sent quote (optional short note), records one deal activity
+  (`automation_note` with `metadata.kind = 'quote_reply_recorded'`, shown as "Quote reply recorded") and refreshes the
+  user's reminders.
+- The rule treats `reply_recorded_at >= sent_at` as an answer, alongside inbound email / inbound call / meeting.
+- "Quote reply recorded" counts as real activity for `warm_stale`.
+- A new sent revision of the quote starts a new wait (its own `sent_at`, reply fields empty).
