@@ -433,7 +433,7 @@ async function main() {
     const TZ = 'Asia/Kolkata';
     const F = await mk('svc');
     extraTenants.push(F);
-    const FU = { f1: uid('f1'), f2: uid('f2'), f3: uid('f3'), fm: uid('fm'), fm2: uid('fm2'), fa: uid('fa') };
+    const FU = { f1: uid('f1'), f2: uid('f2'), f3: uid('f3'), fm: uid('fm'), fm2: uid('fm2'), fa: uid('fa'), fv: uid('fv') };
     await db.insert(s.users).values(
       Object.entries(FU).map(([k, id]) => ({ id, email: `${id}@example.test`, firstName: k.toUpperCase(), lastName: 'Zz' })),
     );
@@ -444,9 +444,14 @@ async function main() {
       { tenantId: F, userId: FU.fm, role: 'manager' as const },
       { tenantId: F, userId: FU.fm2, role: 'manager' as const },
       { tenantId: F, userId: FU.fa, role: 'admin' as const },
+      { tenantId: F, userId: FU.fv, role: 'viewer' as const },
     ]);
     const actor = (k: keyof typeof FU) =>
-      ({ tenantId: F, userId: FU[k], role: k === 'fm' || k === 'fm2' ? 'manager' : k === 'fa' ? 'admin' : 'member' }) as const;
+      ({
+        tenantId: F,
+        userId: FU[k],
+        role: k === 'fm' || k === 'fm2' ? 'manager' : k === 'fa' ? 'admin' : k === 'fv' ? 'viewer' : 'member',
+      }) as const;
     const rescored: string[] = [];
     const deps = (t: Date) => ({ now: () => t, rescore: async (_t: string, dealId: string) => void rescored.push(dealId) });
     const errCode = async (p: Promise<unknown>) => {
@@ -471,6 +476,7 @@ async function main() {
       ns3: await fdeal('svc-ns3', { close: '2026-12-13' }),
       other: await fdeal('svc-other', { owner: FU.f2 }),
       outside: await fdeal('svc-outside', { owner: FU.f3 }),
+      viewer: await fdeal('svc-viewer', { owner: FU.fv }),
     };
     await db.execute(sql`UPDATE deals SET company_id = ${fco} WHERE id = ${FD.snz}`);
     await db.execute(sql`UPDATE deals SET next_step = 'Call CFO' WHERE id = ${FD.ns3}`);
@@ -482,6 +488,8 @@ async function main() {
     await ftask(FD.ns2, '2026-12-20', 'Send pricing');
     const q1 = await quote(F, FD.q, { status: 'sent', sentAt: ago(6) });
     const qDraftF = await quote(F, FD.ns, { status: 'draft' });
+    const qViewer = await quote(F, FD.viewer, { status: 'sent', sentAt: ago(6) });
+    const qOutside = await quote(F, FD.outside, { status: 'sent', sentAt: ago(6) });
     await generateForTenant(F, { now: at });
 
     type FRow = { id: string; user_id: string; deal_id: string; type: string; status: string; snoozed_until: Date | string | null; dismiss_reason: string | null };
@@ -521,12 +529,16 @@ async function main() {
     check('countOpenDeals = distinct deals with an open reminder', (await svc.countOpenDeals(actor('f1'), deps(T(11 * MIN)))) === l0.rows.length);
 
     // ------------------------------------------------------------ permissions
-    check('rep cannot act on another rep\'s deal (forbidden)', (await errCode(svc.actOnDeal(actor('f2'), FD.snz, { kind: 'done' }, deps(T(12 * MIN))))) === 'forbidden');
+    check('rep acting on another rep\'s deal → not_found (reminders not revealed)',
+      (await errCode(svc.actOnDeal(actor('f2'), FD.snz, { kind: 'done' }, deps(T(12 * MIN))))) === 'not_found');
+    check('another rep\'s attempt left the reminders open', (await frem(FD.snz)).filter((r) => r.status === 'open').length === 2);
     check('act on a deal with no reminders → not_found',
       (await errCode(svc.actOnDeal(actor('f1'), '00000000-0000-4000-8000-000000000000', { kind: 'done' }, deps(T(12 * MIN))))) === 'not_found');
     check('listToday(team) as member → forbidden', (await errCode(svc.listToday(actor('f1'), 'team', deps(T(12 * MIN))))) === 'forbidden');
     check('dismiss with an unknown reason → validation',
       (await errCode(svc.actOnDeal(actor('f1'), FD.dis, { kind: 'dismiss', reason: 'meh' as never }, deps(T(12 * MIN))))) === 'validation');
+    check('viewer may act on their own reminders',
+      (await errCode(svc.actOnDeal(actor('fv'), FD.viewer, { kind: 'done' }, deps(T(12 * MIN))))) === 'ok');
     check('DISMISS_REASONS', DISMISS_REASONS.join() === 'not_relevant,already_handled,wrong_data,waiting_on_client');
 
     // ------------------------------------------------------------ snooze / done / dismiss
@@ -593,7 +605,11 @@ async function main() {
     const T4 = T(3 * DAY + 70 * MIN);
     const before = (await frem(FD.q)).filter((r) => r.status === 'open').map((r) => r.type).sort().join();
     check('quote deal starts with quote_unanswered + warm_stale', before === 'no_next_step,quote_unanswered,warm_stale', before);
-    check('recordQuoteReply by another rep → forbidden', (await errCode(recordQuoteReply(actor('f2'), q1, undefined, deps(T4)))) === 'forbidden');
+    check('recordQuoteReply by another rep → not_found', (await errCode(recordQuoteReply(actor('f2'), q1, undefined, deps(T4)))) === 'not_found');
+    check('recordQuoteReply by a viewer on their own deal → forbidden',
+      (await errCode(recordQuoteReply(actor('fv'), qViewer, undefined, deps(T4)))) === 'forbidden');
+    check('recordQuoteReply by a manager on a deal outside their scope → not_found',
+      (await errCode(recordQuoteReply(actor('fm'), qOutside, undefined, deps(T4)))) === 'not_found');
     check('recordQuoteReply note > 500 → validation', (await errCode(recordQuoteReply(actor('f1'), q1, 'x'.repeat(501), deps(T4)))) === 'validation');
     check('recordQuoteReply on a draft quote → validation', (await errCode(recordQuoteReply(actor('f1'), qDraftF, undefined, deps(T4)))) === 'validation');
     check('recordQuoteReply unknown quote → not_found',
@@ -627,7 +643,7 @@ async function main() {
     await refreshForUser(F, FU.f1, { now: () => T5, force: true });
     const qAgain = (await frem(FD.q)).filter((r) => r.status === 'open' && r.type === 'quote_unanswered');
     check('a new sent revision fires again', qAgain.length === 1, await frem(FD.q));
-    check('recordQuoteReply by a rep outside the scope → forbidden', (await errCode(recordQuoteReply(actor('f3'), q2, undefined, deps(T5)))) === 'forbidden');
+    check('recordQuoteReply by a rep outside the scope → not_found', (await errCode(recordQuoteReply(actor('f3'), q2, undefined, deps(T5)))) === 'not_found');
     await recordQuoteReply(actor('fm'), q2, undefined, deps(T5));
     check('manager can record a reply for a rep in scope (owner refreshed)',
       (await frem(FD.q)).filter((r) => r.status === 'open' && r.type === 'quote_unanswered').length === 0);
@@ -645,6 +661,10 @@ async function main() {
       (await errCode(svc.setNextStep(actor('f1'), FD.ns, { text: 'Call', dueDate: '2026-02-30' }, deps(T6)))) === 'validation');
     check('setNextStep by another rep → forbidden',
       (await errCode(svc.setNextStep(actor('f2'), FD.ns, { text: 'Call', dueDate: today6 }, deps(T6)))) === 'forbidden');
+    check('setNextStep by a viewer on their own deal → forbidden',
+      (await errCode(svc.setNextStep(actor('fv'), FD.viewer, { text: 'Call', dueDate: today6 }, deps(T6)))) === 'forbidden');
+    check('setNextStep by a manager on a deal outside their scope → forbidden',
+      (await errCode(svc.setNextStep(actor('fm'), FD.outside, { text: 'Call', dueDate: today6 }, deps(T6)))) === 'forbidden');
     check('setNextStep unknown deal → not_found',
       (await errCode(svc.setNextStep(actor('f1'), '00000000-0000-4000-8000-000000000000', { text: 'Call', dueDate: today6 }, deps(T6)))) === 'not_found');
     check('ns has no_next_step before', (await frem(FD.ns)).some((r) => r.status === 'open' && r.type === 'no_next_step'));
@@ -678,6 +698,30 @@ async function main() {
     const nextDay = new Date(dayStartUtc(addDays(localDay(T7, TZ), 1), TZ).getTime() + 60 * MIN);
     check('shouldAutoOpen true again the next local day', (await svc.shouldAutoOpen(actor('f1'), deps(nextDay))) === true);
     check('shouldAutoOpen false with no open deals', (await svc.shouldAutoOpen(actor('fa'), deps(nextDay))) === false);
+
+    // ------------------------------------------------------------ snooze across a DST change (America/New_York)
+    const G = await mk('dst');
+    extraTenants.push(G);
+    const gU = uid('g1');
+    await db.insert(s.users).values({ id: gU, email: `${gU}@example.test`, firstName: 'G1', lastName: 'Zz' });
+    await db.insert(s.memberships).values({ tenantId: G, userId: gU, role: 'member' as const });
+    await db.execute(sql`INSERT INTO organization_settings (tenant_id, timezone) VALUES (${G}, 'America/New_York')
+      ON CONFLICT (tenant_id) DO UPDATE SET timezone = EXCLUDED.timezone`);
+    const gA = await deal(G, 'dst-a', { owner: gU, createdDaysAgo: 400 });
+    const gB = await deal(G, 'dst-b', { owner: gU, createdDaysAgo: 400 });
+    const DST_NOW = new Date('2026-03-07T17:00:00Z'); // 12:00 EST Sat; clocks spring forward Sun 2026-03-08
+    await generateForTenant(G, { now: () => DST_NOW });
+    const gActor = { tenantId: G, userId: gU, role: 'member' as const };
+    await svc.actOnDeal(gActor, gA, { kind: 'snooze', until: '1d' }, { now: () => DST_NOW });
+    await svc.actOnDeal(gActor, gB, { kind: 'snooze', until: '3d' }, { now: () => DST_NOW });
+    const gUntil = async (dealId: string) =>
+      ((await db.execute(sql`SELECT snoozed_until FROM user_reminders WHERE tenant_id = ${G} AND deal_id = ${dealId} AND status = 'snoozed'`)) as unknown as Array<{
+        snoozed_until: Date | string;
+      }>).map((r) => new Date(r.snoozed_until).toISOString());
+    const ua = await gUntil(gA);
+    const ub = await gUntil(gB);
+    check('DST: snooze 1d → local 00:00 EST on 2026-03-08', ua.length === 1 && ua[0] === '2026-03-08T05:00:00.000Z', ua);
+    check('DST: snooze 3d → local 00:00 EDT on 2026-03-10', ub.length === 1 && ub[0] === '2026-03-10T04:00:00.000Z', ub);
   } finally {
     await db.execute(sql`DELETE FROM tenants WHERE id IN (${A}, ${B})`);
     for (const x of extraTenants) await db.execute(sql`DELETE FROM tenants WHERE id = ${x}`);

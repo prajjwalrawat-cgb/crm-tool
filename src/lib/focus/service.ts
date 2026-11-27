@@ -14,6 +14,7 @@ import type { FocusEvent } from '@/db/schema/enums';
 import { recordActivity } from '@/lib/activity/recorder';
 import { runWithTenantContext, tenantTransaction, type DbExecutor } from '@/lib/db-context';
 import { queueDealScoreRecompute } from '@/lib/deals/scoring/queue';
+import { can } from '@/lib/rbac';
 import { getTenantTz } from '@/lib/reports/manager/rollup';
 import { scopeIncludes, scopeUsers, textArray, type ReportScope } from '@/lib/reports/manager/scope';
 import { addDays, dayStartUtc, localDay } from '@/lib/reports/manager/time';
@@ -87,6 +88,9 @@ export const NEXT_STEP_MAX = 200;
 type Tx = Parameters<Parameters<typeof tenantTransaction>[0]>[0];
 
 const clock = (deps: FocusDeps) => (deps.now ?? (() => new Date()))();
+
+/** Activity row timestamp: the injected clock if any, else the DB's now(). */
+export const activityAt = (deps: FocusDeps, now: Date): Date | undefined => (deps.now ? now : undefined);
 
 export function inActorContext<T>(actor: FocusActor, fn: () => Promise<T>): Promise<T> {
   return runWithTenantContext({ tenantId: actor.tenantId, userId: actor.userId }, fn);
@@ -281,8 +285,9 @@ function validateAction(action: DealAction): void {
 
 /**
  * Snooze / Done / Dismiss a deal: applies to every one of the actor's OWN open
- * reminders on it, one focus_event per reminder. Someone else's reminders →
- * forbidden; none open at all → not_found.
+ * reminders on it, one focus_event per reminder. None of the actor's own open
+ * → not_found (other users' reminders are never revealed). Allowed for every
+ * role, viewers included: it only touches the actor's own reminders.
  */
 export async function actOnDeal(actor: FocusActor, dealId: string, action: DealAction, deps: FocusDeps = {}): Promise<void> {
   validateAction(action);
@@ -291,17 +296,21 @@ export async function actOnDeal(actor: FocusActor, dealId: string, action: DealA
   await inActorContext(actor, async () => {
     const tz = action.kind === 'snooze' ? await getTenantTz(actor.tenantId) : null;
     await tenantTransaction(async (tx) => {
-      const open = await tx
-        .select({ id: userReminders.id, userId: userReminders.userId })
-        .from(userReminders)
-        .where(
-          and(eq(userReminders.tenantId, actor.tenantId), eq(userReminders.dealId, dealId), eq(userReminders.status, 'open')),
-        );
-      const mine = open.filter((r) => r.userId === actor.userId).map((r) => r.id);
-      if (mine.length === 0) {
-        if (open.length > 0) throw new FocusError('forbidden', 'Only the rep the reminder is for can act on it.');
-        throw new FocusError('not_found', 'Nothing to act on for this deal.');
-      }
+      // Only the actor's own reminders: someone else's are never revealed.
+      const mine = (
+        await tx
+          .select({ id: userReminders.id })
+          .from(userReminders)
+          .where(
+            and(
+              eq(userReminders.tenantId, actor.tenantId),
+              eq(userReminders.dealId, dealId),
+              eq(userReminders.userId, actor.userId),
+              eq(userReminders.status, 'open'),
+            ),
+          )
+      ).map((r) => r.id);
+      if (mine.length === 0) throw new FocusError('not_found', 'Nothing to act on for this deal.');
 
       const set =
         action.kind === 'snooze'
@@ -363,6 +372,7 @@ export async function setNextStep(
   if (typeof input.dueDate !== 'string' || !isRealYmd(input.dueDate)) {
     throw new FocusError('validation', 'Pick a valid date.');
   }
+  if (!can(actor.role, 'manageDeals')) throw new FocusError('forbidden', 'Your role cannot plan steps on deals.');
   if (!isUuid(dealId)) throw new FocusError('not_found', 'Deal not found.');
   const now = clock(deps);
 
@@ -409,7 +419,7 @@ export async function setNextStep(
           linkedEntityId: task.entityId,
           source: 'focus_next_step',
         },
-        createdAt: now,
+        createdAt: activityAt(deps, now),
       });
       await tx
         .update(deals)

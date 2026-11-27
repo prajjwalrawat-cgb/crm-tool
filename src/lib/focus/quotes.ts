@@ -5,9 +5,11 @@ import { and, eq, isNull, sql } from 'drizzle-orm';
 import { deals, quotes } from '@/db/schema';
 import { recordActivity } from '@/lib/activity/recorder';
 import { tenantTransaction } from '@/lib/db-context';
+import { can } from '@/lib/rbac';
 
 import { refreshForUser } from './generate';
 import {
+  activityAt,
   actorScope,
   canActFor,
   FocusError,
@@ -25,7 +27,7 @@ export const QUOTE_REPLY_NOTE_MAX = 500;
  * answered, records a "Quote reply recorded" deal activity (counts as real
  * activity for warm_stale), then force-refreshes the deal owner's reminders
  * after the write commits. The actor must own the deal or have its owner in
- * their report scope. A new sent revision starts with empty reply fields.
+ * their report scope (else not_found); viewers are forbidden. A new sent revision starts with empty reply fields.
  */
 export async function recordQuoteReply(
   actor: FocusActor,
@@ -38,6 +40,9 @@ export async function recordQuoteReply(
     throw new FocusError('validation', `Keep the note under ${QUOTE_REPLY_NOTE_MAX} characters.`);
   }
   const replyNote = trimmed === '' ? null : trimmed;
+  if (!can(actor.role, 'manageDeals') || !can(actor.role, 'manageQuotes')) {
+    throw new FocusError('forbidden', 'Your role cannot update quotes.');
+  }
   if (!isUuid(quoteId)) throw new FocusError('not_found', 'Quote not found.');
   const now = (deps.now ?? (() => new Date()))();
 
@@ -59,7 +64,8 @@ export async function recordQuoteReply(
         .where(and(eq(quotes.tenantId, actor.tenantId), eq(quotes.id, quoteId)))
         .limit(1);
       if (!q || !q.dealId) throw new FocusError('not_found', 'Quote not found.');
-      if (!canActFor(actor, scope, q.ownerId)) throw new FocusError('forbidden', 'You cannot update this quote.');
+      // A quote on a deal the actor cannot act for looks the same as a missing one.
+      if (!canActFor(actor, scope, q.ownerId)) throw new FocusError('not_found', 'Quote not found.');
       if (q.status !== 'sent' || !q.sentAt) throw new FocusError('validation', 'Only a sent quote can be marked as replied.');
       if (q.replyRecordedAt) throw new FocusError('validation', 'A reply is already recorded for this quote.');
 
@@ -85,7 +91,7 @@ export async function recordQuoteReply(
         entityId: q.dealId,
         action: 'automation_note',
         metadata: { kind: 'quote_reply_recorded', quoteId: q.id, note: replyNote },
-        createdAt: now,
+        createdAt: activityAt(deps, now),
       });
       return { dealId: q.dealId, ownerId: q.ownerId };
     });
