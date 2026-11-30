@@ -184,6 +184,53 @@ async function main() {
     check('rollup subject singular', er.rollupSubject(1) === 'Team focus: 1 rep with deals needing attention');
   }
 
+  // panel UI helpers + route helpers (pure)
+  {
+    const ui = await import('../src/lib/focus/ui');
+    const http = await import('../src/app/api/focus/_lib/http');
+    const { FocusError } = await import('../src/lib/focus/constants');
+    check('ui snooze labels', ui.SNOOZE_OPTIONS.map((o) => `${o.until}=${o.label}`).join() === '1d=1 day,3d=3 days,1w=1 week', ui.SNOOZE_OPTIONS);
+    // 20:00Z on 27 Nov is already 28 Nov 01:30 in Kolkata.
+    const late = new Date('2026-11-27T20:00:00Z');
+    const kb = ui.nextStepDateBounds(late, 'Asia/Kolkata');
+    check('ui next-step bounds tenant-local (Kolkata rolls over)', kb.min === '2026-11-28' && kb.defaultDate === '2026-11-29', kb);
+    const ub = ui.nextStepDateBounds(late, 'America/New_York');
+    check('ui next-step bounds tenant-local (NY same day)', ub.min === '2026-11-27' && ub.defaultDate === '2026-11-28', ub);
+    const eom = ui.nextStepDateBounds(new Date('2026-12-31T12:00:00Z'), 'UTC');
+    check('ui next-step default crosses year', eom.defaultDate === '2027-01-01', eom);
+    check('ui tenantToday', ui.tenantToday(late, 'Asia/Kolkata') === '2026-11-28');
+    check('ui formatHm tz', ui.formatHm('2026-11-27T03:05:00Z', 'Asia/Kolkata') === '08:35' && ui.formatHm(new Date('2026-11-27T23:59:00Z'), 'UTC') === '23:59', ui.formatHm('2026-11-27T03:05:00Z', 'Asia/Kolkata'));
+    check('ui formatHm midnight is 00', ui.formatHm('2026-11-27T18:30:00Z', 'Asia/Kolkata') === '00:00', ui.formatHm('2026-11-27T18:30:00Z', 'Asia/Kolkata'));
+    check('ui formatHm null/bad', ui.formatHm(null, 'UTC') === null && ui.formatHm('nope', 'UTC') === null);
+    check('ui last activity copy', ui.lastActivityLabel(null) === 'No activity yet' && ui.lastActivityLabel(0) === 'Last activity: today' && ui.lastActivityLabel(1) === 'Last activity: 1 day ago' && ui.lastActivityLabel(12) === 'Last activity: 12 days ago');
+    check('ui next step copy', ui.nextStepLabel(null) === 'No next step' && ui.nextStepLabel('  ') === 'No next step' && ui.nextStepLabel('Call · 20 Dec') === 'Next step: Call · 20 Dec');
+    const byType = ui.countByTopType([{ topType: 'no_next_step' }, { topType: 'warm_stale' }, { topType: 'no_next_step' }, { topType: 'overdue_followup' }]);
+    check('ui counts by top type in urgency order', byType.map((b) => `${b.type}:${b.count}`).join() === 'overdue_followup:1,warm_stale:1,no_next_step:2', byType);
+    check('ui counts empty', ui.countByTopType([]).length === 0);
+    check('ui quoteIdOf', ui.quoteIdOf({ reasons: [{ type: 'warm_stale', text: '', details: {} }, { type: 'quote_unanswered', text: '', details: { id: 'q-9' } }] }) === 'q-9');
+    check('ui quoteIdOf none', ui.quoteIdOf({ reasons: [{ type: 'warm_stale', text: '', details: {} }] }) === null && ui.quoteIdOf({ reasons: [{ type: 'quote_unanswered', text: '', details: {} }] }) === null);
+    check('ui badge', ui.badgeText(0) === null && ui.badgeText(-1) === null && ui.badgeText(3) === '3' && ui.badgeText(120) === '99+');
+
+    const st = (e: unknown) => http.focusErrorResponse(e).status;
+    check('http FocusError → 403/404/400', st(new FocusError('forbidden', 'x')) === 403 && st(new FocusError('not_found', 'x')) === 404 && st(new FocusError('validation', 'x')) === 400);
+    check('http unknown error → 500', st(new Error('boom')) === 500);
+    const body = await http.focusErrorResponse(new FocusError('not_found', 'Nothing to act on for this deal.')).json();
+    check('http error body', body.error === 'Nothing to act on for this deal.' && body.code === 'not_found', body);
+    check('http no-store', http.focusErrorResponse(new Error('x')).headers.get('Cache-Control') === 'no-store');
+    let zodStatus = 0;
+    try { http.parseActionBody({ kind: 'snooze', until: '2w' }); } catch (e) { zodStatus = st(e); }
+    check('http bad snooze → 400', zodStatus === 400);
+    const ok = (f: () => unknown) => { try { f(); return true; } catch { return false; } };
+    check('http action bodies', ok(() => http.parseActionBody({ kind: 'snooze', until: '1w' })) && ok(() => http.parseActionBody({ kind: 'done' })) && ok(() => http.parseActionBody({ kind: 'dismiss', reason: 'wrong_data' })));
+    check('http rejects bad dismiss / unknown kind', !ok(() => http.parseActionBody({ kind: 'dismiss', reason: 'meh' })) && !ok(() => http.parseActionBody({ kind: 'nuke' })) && !ok(() => http.parseActionBody({})));
+    check('http next-step body', ok(() => http.parseNextStepBody({ text: 'Call', dueDate: '2026-12-01' })) && !ok(() => http.parseNextStepBody({ text: 'Call', dueDate: '1/12/2026' })));
+    check('http reply body', ok(() => http.parseReplyBody({})) && ok(() => http.parseReplyBody(null)) && ok(() => http.parseReplyBody({ note: 'ok' })) && !ok(() => http.parseReplyBody({ note: 5 })));
+    check('http view', http.parseView(new URLSearchParams('view=team')) === 'team' && http.parseView(new URLSearchParams('view=x')) === 'mine' && http.parseView(new URLSearchParams('')) === 'mine');
+    let badJson = 0;
+    try { await http.readJson(new Request('http://x', { method: 'POST', body: '{nope' })); } catch (e) { badJson = st(e); }
+    check('http malformed JSON → 400', badJson === 400);
+  }
+
   for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${!r.ok && r.detail ? `  ${r.detail}` : ''}`);
   const passed = results.filter((r) => r.ok).length;
   console.log(`\nfocus selftest: ${passed} passed, ${results.length - passed} failed`);

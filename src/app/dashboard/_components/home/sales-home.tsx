@@ -30,6 +30,9 @@ import { resolveStageProbabilities } from '@/lib/deals/stage-probability';
 import { getOrgSettings } from '@/lib/org-settings/queries';
 import { pipelineByStageRunner } from '@/lib/reports/queries/pipeline-by-stage';
 import { getMyTasksSummary } from '@/lib/tasks/queries';
+import type { MembershipRole } from '@/db/schema';
+import { listToday } from '@/lib/focus/service';
+import { countByTopType } from '@/lib/focus/ui';
 
 import { RevenueTrendChart } from '../revenue-trend-chart';
 import { StageConversionBars } from '../stage-conversion-bars';
@@ -41,6 +44,7 @@ import {
   UpcomingFollowUpsCard,
 } from '../intel-widgets';
 
+import { FocusCard } from './focus-card';
 import { Greeting } from './greeting';
 
 /**
@@ -57,10 +61,12 @@ export async function SalesHome({
   tenantId,
   tenantName,
   userId,
+  role,
 }: {
   tenantId: string;
   tenantName: string;
   userId: string;
+  role: MembershipRole;
 }) {
   const [
     user,
@@ -74,6 +80,7 @@ export async function SalesHome({
     savedChartView,
     savedStageConversionView,
     savedStageDonutView,
+    focus,
   ] = await Promise.all([
     currentUser(),
     getOrgSettings(tenantId),
@@ -93,6 +100,8 @@ export async function SalesHome({
     readRevenueTrendView({ tenantId, userId }),
     readStageConversionView({ tenantId, userId }),
     readStageDonutView({ tenantId, userId }),
+    // Today's Focus card; never blocks the home if focus is unavailable.
+    listToday({ tenantId, userId, role }, 'mine').catch(() => null),
   ]);
 
   const money = (m: number) =>
@@ -123,6 +132,8 @@ export async function SalesHome({
       />
 
       {isOnboarding ? <OnboardingBanner firstName={user?.firstName} /> : null}
+
+      {focus ? <FocusCard initialCount={focus.count} initialByType={countByTopType(focus.rows)} /> : null}
 
       {/* Hero: revenue trend chart, scoped to MY deals (90-day window).
           We pass the *currency context* (serializable scalars), not a

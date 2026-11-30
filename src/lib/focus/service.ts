@@ -20,6 +20,14 @@ import { scopeIncludes, scopeUsers, textArray, type ReportScope } from '@/lib/re
 import { addDays, dayStartUtc, localDay } from '@/lib/reports/manager/time';
 
 import { loadActivity, uuidArrayParam } from './activity';
+import {
+  DISMISS_REASONS,
+  FocusError,
+  NEXT_STEP_MAX,
+  SNOOZE_DAYS,
+  type DismissReason,
+  type SnoozeUntil,
+} from './constants';
 import { refreshForUser } from './generate';
 import { toDealRows, type DealRow, type DealSummary } from './rows';
 import type { ReminderType } from './types';
@@ -42,28 +50,16 @@ export type FocusDeps = {
   rescore?: (tenantId: string, dealId: string, reason: string) => Promise<void>;
 };
 
-export type FocusErrorCode = 'forbidden' | 'not_found' | 'validation';
-
-export class FocusError extends Error {
-  readonly code: FocusErrorCode;
-  constructor(code: FocusErrorCode, message: string) {
-    super(message);
-    this.name = 'FocusError';
-    this.code = code;
-  }
-}
-
-export const DISMISS_REASONS = ['not_relevant', 'already_handled', 'wrong_data', 'waiting_on_client'] as const;
-export type DismissReason = (typeof DISMISS_REASONS)[number];
-export const DISMISS_REASON_LABELS: Record<DismissReason, string> = {
-  not_relevant: 'Not relevant',
-  already_handled: 'Already handled',
-  wrong_data: 'Wrong data',
-  waiting_on_client: 'Waiting on client',
-};
-
-export const SNOOZE_DAYS = { '1d': 1, '3d': 3, '1w': 7 } as const;
-export type SnoozeUntil = keyof typeof SNOOZE_DAYS;
+export {
+  DISMISS_REASON_LABELS,
+  DISMISS_REASONS,
+  FocusError,
+  NEXT_STEP_MAX,
+  SNOOZE_DAYS,
+  type DismissReason,
+  type FocusErrorCode,
+  type SnoozeUntil,
+} from './constants';
 
 export type DealAction =
   | { kind: 'snooze'; until: SnoozeUntil }
@@ -83,7 +79,6 @@ const DAY_MS = 86_400_000;
 const TEAM_ROLES: MembershipRole[] = ['owner', 'admin', 'manager'];
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-export const NEXT_STEP_MAX = 200;
 
 type Tx = Parameters<Parameters<typeof tenantTransaction>[0]>[0];
 
@@ -351,6 +346,9 @@ export async function actOnDeal(actor: FocusActor, dealId: string, action: DealA
   });
 }
 
+/** What Set next step created: the caller notifies the owner when they are not the actor. */
+export type NextStepResult = { taskId: string; ownerId: string | null; title: string; dueDate: string };
+
 const YMD_RE = /^\d{4}-\d{2}-\d{2}$/;
 const isRealYmd = (d: string) => YMD_RE.test(d) && addDays(d, 0) === d;
 
@@ -364,7 +362,7 @@ export async function setNextStep(
   dealId: string,
   input: { text: string; dueDate: string },
   deps: FocusDeps = {},
-): Promise<void> {
+): Promise<NextStepResult> {
   const text = typeof input.text === 'string' ? input.text.trim() : '';
   if (text.length < 1 || text.length > NEXT_STEP_MAX) {
     throw new FocusError('validation', `Describe the next step in 1–${NEXT_STEP_MAX} characters.`);
@@ -376,12 +374,12 @@ export async function setNextStep(
   if (!isUuid(dealId)) throw new FocusError('not_found', 'Deal not found.');
   const now = clock(deps);
 
-  await inActorContext(actor, async () => {
+  return inActorContext(actor, async () => {
     const tz = await getTenantTz(actor.tenantId);
     if (input.dueDate < localDay(now, tz)) throw new FocusError('validation', 'The date must be today or later.');
     const scope = await actorScope(actor);
 
-    const ownerId = await tenantTransaction(async (tx) => {
+    const { ownerId, taskId } = await tenantTransaction(async (tx) => {
       const [deal] = await tx
         .select({ id: deals.id, ownerId: deals.ownerId })
         .from(deals)
@@ -449,11 +447,12 @@ export async function setNextStep(
         event: 'actioned',
         createdAt: now,
       });
-      return deal.ownerId;
+      return { ownerId: deal.ownerId, taskId: task.id };
     });
 
     if (ownerId) await refreshForUser(actor.tenantId, ownerId, { now: () => now, force: true });
     await rescoreSafe(deps, actor.tenantId, dealId, 'task_created');
+    return { taskId, ownerId, title: text, dueDate: input.dueDate };
   });
 }
 

@@ -7,6 +7,7 @@ import { recordActivity } from '@/lib/activity/recorder';
 import { tenantTransaction } from '@/lib/db-context';
 import { can } from '@/lib/rbac';
 
+import { QUOTE_REPLY_NOTE_MAX } from './constants';
 import { refreshForUser } from './generate';
 import {
   activityAt,
@@ -20,7 +21,7 @@ import {
   type FocusDeps,
 } from './service';
 
-export const QUOTE_REPLY_NOTE_MAX = 500;
+export { QUOTE_REPLY_NOTE_MAX };
 
 /**
  * "Client replied" (no Gmail sync): marks the deal's latest sent quote as

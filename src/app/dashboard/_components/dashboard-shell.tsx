@@ -13,6 +13,7 @@ import { CommandPalette } from './command-palette';
 // import { CopilotPanel } from './copilot-panel';
 import { SoftphoneBar } from './telephony/softphone-bar';
 import { EditModeProvider } from './edit-mode/edit-mode-context';
+import type { FocusConfig } from './focus/focus-button';
 import { Header } from './header';
 import { NavBadgesContext, type NavBadges } from './nav-badges';
 import { Sidebar } from './sidebar';
@@ -35,6 +36,7 @@ export function DashboardShell({
   canCreateWorkspace,
   isOwner,
   navBadges = {},
+  focus = null,
 }: {
   children: ReactNode;
   tenantId: string;
@@ -48,6 +50,8 @@ export function DashboardShell({
   canCreateWorkspace: boolean;
   isOwner: boolean;
   navBadges?: NavBadges;
+  /** Today's Focus header button; null hides it. */
+  focus?: FocusConfig | null;
 }) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -175,6 +179,7 @@ export function DashboardShell({
             workspaces={workspaces}
             canCreateWorkspace={canCreateWorkspace}
             persona={persona}
+            focus={focus}
           />
           {/*
             Tenant-scoped invalidation boundary. When the active tenant

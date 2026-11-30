@@ -6,6 +6,7 @@ import { useEffect, useState } from 'react';
 import type { Notification } from '@/db/schema';
 import type { Persona } from '@/lib/personas';
 
+import { FocusButton, type FocusConfig } from './focus/focus-button';
 import { NotificationBell } from './notification-bell';
 import { PresenceIndicator } from './presence-indicator';
 import { UserMenu } from './user-menu';
@@ -27,6 +28,8 @@ type Props = {
   canCreateWorkspace: boolean;
   /** Viewer's persona (role-dependent notification links). */
   persona: Persona;
+  /** Today's Focus button config; null hides it. */
+  focus?: FocusConfig | null;
 };
 
 export function Header({
@@ -40,6 +43,7 @@ export function Header({
   workspaces,
   canCreateWorkspace,
   persona,
+  focus = null,
 }: Props) {
   // Render the platform-correct shortcut on first mount only, so the
   // shortcut hint matches the OS the user is actually on without
@@ -87,6 +91,7 @@ export function Header({
           arrives. This component lives in the Header (outside the
           shell's tenant-scoped children div) so it needs its own key.
         */}
+        {focus ? <FocusButton key={`focus:${tenantId}:${currentUserId}`} config={focus} /> : null}
         <NotificationBell
           key={`${tenantId}:${currentUserId}`}
           tenantId={tenantId}

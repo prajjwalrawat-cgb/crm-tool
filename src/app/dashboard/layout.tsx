@@ -7,12 +7,17 @@ import { displayNameForUser, getUserById } from '@/lib/auth/users';
 import { listUserWorkspaces } from '@/lib/auth/workspaces';
 import { countMyPending } from '@/lib/ai/suggestions/service';
 import { runWithTenantContext } from '@/lib/db-context';
+import { canSeeTeam, countOpenDeals, shouldAutoOpen } from '@/lib/focus/service';
 import { ensureMembership } from '@/lib/membership';
 import { listNotificationsForUser } from '@/lib/notifications/queries';
+import { getOrgSettings } from '@/lib/org-settings/queries';
 import { personaOf } from '@/lib/personas';
+import { can } from '@/lib/rbac';
+import { isValidTz } from '@/lib/reports/manager/time';
 import { ensureTenant } from '@/lib/tenant';
 
 import { DashboardShell } from './_components/dashboard-shell';
+import type { FocusConfig } from './_components/focus/focus-button';
 
 export default async function DashboardLayout({
   children,
@@ -34,9 +39,10 @@ export default async function DashboardLayout({
   // serial await chain. With the larger pool (see src/db/index.ts) these
   // genuinely run concurrently; the per-request cache() de-dupes the
   // membership/tenant/user lookups the pages below repeat.
-  const [membership, initialNotifications, userRow, workspacesRaw, pendingSuggestions] =
+  const membershipP = ensureMembership();
+  const [membership, initialNotifications, userRow, workspacesRaw, pendingSuggestions, focus] =
     await Promise.all([
-      ensureMembership(),
+      membershipP,
       userId
         ? runWithTenantContext({ tenantId: tenant.id, userId }, () =>
             listNotificationsForUser(tenant.id, userId, { limit: 30 }),
@@ -48,6 +54,12 @@ export default async function DashboardLayout({
       userId
         ? runWithTenantContext({ tenantId: tenant.id, userId }, () => countMyPending(tenant.id, userId)).catch(() => 0)
         : Promise.resolve(0),
+      // Today's Focus header button: one countOpenDeals + one shouldAutoOpen
+      // (in that order, so the second sees the first's throttled refresh).
+      // Never blocks the layout: on any failure the button is simply hidden.
+      membershipP
+        .then((m) => (userId && m && m.status === 'active' ? loadFocusConfig(tenant.id, userId, m.role) : null))
+        .catch(() => null),
     ]);
 
   const persona = personaOf(membership?.role ?? null);
@@ -78,8 +90,32 @@ export default async function DashboardLayout({
       canCreateWorkspace={canCreate}
       isOwner={isOwner}
       navBadges={{ suggestions: pendingSuggestions }}
+      focus={focus}
     >
       {children}
     </DashboardShell>
   );
+}
+
+async function loadFocusConfig(
+  tenantId: string,
+  userId: string,
+  role: Parameters<typeof canSeeTeam>[0],
+): Promise<FocusConfig> {
+  const actor = { tenantId, userId, role };
+  const initialCount = await countOpenDeals(actor);
+  const autoOpen = await shouldAutoOpen(actor);
+  const settings = await runWithTenantContext({ tenantId, userId }, () => getOrgSettings(tenantId));
+  return {
+    initialCount,
+    autoOpen,
+    tz: isValidTz(settings.timezone) ? settings.timezone : 'Asia/Kolkata',
+    currency: {
+      defaultCurrency: settings.defaultCurrency,
+      currencyLocale: settings.currencyLocale,
+      compactNumbers: settings.compactNumbers,
+    },
+    perms: { canManageDeals: can(role, 'manageDeals'), canManageQuotes: can(role, 'manageQuotes') },
+    canSeeTeam: canSeeTeam(role),
+  };
 }
