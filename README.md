@@ -152,6 +152,16 @@ Creates two workspaces, `field-askmira` and `field-solo`, each with a manager an
 
 `pnpm selftest:field` (pure) and `pnpm selftest:field-db` (needs the test database, never production).
 
+## Today's Focus
+
+A daily list of the deals that need each rep: overdue follow-ups, closing soon, warm deals gone quiet, unanswered quotes and deals with no next step. Shown in a header panel and a morning email, rule-based (no AI). Design notes: `docs/todays-focus/ARCHITECTURE.md`.
+
+- Settings: Settings, Today's Focus (owner and admin). Each person can mute the email under Settings, Digests.
+- "Client replied" on the latest sent quote (deal page, Quotes card) stops the unanswered-quote reminder.
+- Seed: `pnpm seed:focus [--reset]` creates the `focus-demo` workspace (`mgr@`, `rep1@`, `rep2@focus-demo.test`, password `Test@12345`) and prints each rep's list. Local test DB only.
+- No new environment variables. Migrations `0083` and `0084` run in the build chain.
+- Tests: `pnpm selftest:focus` and `pnpm selftest:focus-db` (test database, never production).
+
 ## Learn More
 
 To learn more about Next.js, take a look at the following resources:

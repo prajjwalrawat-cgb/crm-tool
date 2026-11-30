@@ -140,6 +140,8 @@ const PERMISSIONS = {
   bulkParkProspects: ['owner', 'admin', 'manager'],
   /** Prospect Board: team-level reports (funnel, source quality). */
   viewProspectReports: ['owner', 'admin', 'manager'],
+  /** Today's Focus: reminder rules, morning time and emails. Admin tier. */
+  manageFocusSettings: ['owner', 'admin'],
   /** Field Meetings: see the team's day board (reps see only their own). */
   viewFieldTeam: ['owner', 'admin', 'manager'],
   /** Field Meetings: check-in radius, grace, MOM due and tracking hours. */

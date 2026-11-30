@@ -854,6 +854,8 @@ const listColumns = {
   createdBy: quotes.createdBy,
   createdAt: quotes.createdAt,
   sentAt: quotes.sentAt,
+  replyRecordedAt: quotes.replyRecordedAt,
+  replyNote: quotes.replyNote,
 };
 
 /**
