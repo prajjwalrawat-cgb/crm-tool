@@ -253,7 +253,7 @@ export async function generateForTenant(tenantId: string, deps: GenerateDeps = {
 /**
  * Refresh one user's reminders, throttled: skipped (returns false) when the
  * user was refreshed less than 5 minutes ago (or `minIntervalMs`, floored at
- * 10 s), unless `force`. Must not be
+ * 2 s), unless `force`. Must not be
  * called inside an open tenantTransaction.
  */
 export async function refreshForUser(tenantId: string, userId: string, deps: RefreshDeps = {}): Promise<boolean> {

@@ -304,7 +304,7 @@ export async function headerState(actor: FocusActor, deps: FocusDeps = {}): Prom
 
 /**
  * After the user logs a call / adds a note from the panel: refresh their own
- * reminders, throttled at the 10 s floor so rapid repeats coalesce.
+ * reminders, throttled at the 2 s floor so rapid repeats coalesce.
  */
 export async function refreshAfterActivity(actor: Pick<FocusActor, 'tenantId' | 'userId'>, deps: FocusDeps = {}): Promise<boolean> {
   const now = clock(deps);

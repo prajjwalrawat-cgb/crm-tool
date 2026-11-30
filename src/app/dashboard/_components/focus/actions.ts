@@ -8,7 +8,7 @@ import { getCurrentTenant } from '@/lib/tenant';
 
 /**
  * Panel wrappers around the existing deal actions: on success, refresh the
- * caller's own reminders server-side (10 s floor, so repeats coalesce) so the
+ * caller's own reminders server-side (2 s floor, so repeats coalesce) so the
  * panel's refetch shows the updated row. No client-callable force refresh.
  */
 

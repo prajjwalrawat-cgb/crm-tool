@@ -713,8 +713,22 @@ async function main() {
     check('listToday skipRefresh does not refresh', String(skipped.refreshedAt) === String(hsBefore), { before: hsBefore, after: skipped.refreshedAt });
     const fresh = await svc.listToday(actor('f1'), 'mine', deps(hsLater));
     check('listToday mine refreshes after the throttle', fresh.refreshedAt?.getTime() === hsLater.getTime(), fresh.refreshedAt);
-    check('refreshAfterActivity coalesces within 10 s', (await svc.refreshAfterActivity(actor('f1'), deps(new Date(hsLater.getTime() + 5_000)))) === false);
-    check('refreshAfterActivity runs after 10 s', (await svc.refreshAfterActivity(actor('f1'), deps(new Date(hsLater.getTime() + 11_000)))) === true);
+    check('refreshAfterActivity coalesces within 2 s', (await svc.refreshAfterActivity(actor('f1'), deps(new Date(hsLater.getTime() + 1_000)))) === false);
+    check('refreshAfterActivity runs after 2 s', (await svc.refreshAfterActivity(actor('f1'), deps(new Date(hsLater.getTime() + 2_500)))) === true);
+
+    // Open panel (refresh) → log a call 3 s later → the action's refresh clears warm_stale.
+    // (Same path as focusLogCallAction: the call_logged activity, then refreshAfterActivity.)
+    const actDeal = await fdeal('svc-act', { stage: 'proposal', createdDaysAgo: 400 });
+    const R = new Date(hsLater.getTime() + 60_000);
+    await activity(F, actDeal, 'call_logged', new Date(R.getTime() - 10 * 86_400_000));
+    await refreshForUser(F, FU.f1, { now: () => R, force: true }); // the panel's GET refresh
+    check('act flow: warm_stale open after the panel refresh', (await frem(actDeal)).some((r) => r.type === 'warm_stale' && r.status === 'open'), await frem(actDeal));
+    const R3 = new Date(R.getTime() + 3_000);
+    await activity(F, actDeal, 'call_logged', R3);
+    check('act flow: refreshAfterActivity 3 s later runs', (await svc.refreshAfterActivity(actor('f1'), deps(R3))) === true);
+    check('act flow: logging a call 3 s after opening the panel resolves warm_stale',
+      (await frem(actDeal)).some((r) => r.type === 'warm_stale' && r.status === 'resolved') && !(await frem(actDeal)).some((r) => r.type === 'warm_stale' && r.status === 'open'),
+      await frem(actDeal));
 
     // ------------------------------------------------------------ snooze across a DST change (America/New_York)
     const G = await mk('dst');

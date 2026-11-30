@@ -32,8 +32,12 @@ export const QUOTE_REPLY_NOTE_MAX = 500;
 
 /** Default per-user refresh throttle (page loads). */
 export const REFRESH_THROTTLE_MS = 5 * 60_000;
-/** Floor for `minIntervalMs`: user-triggered refreshes never run more than once per 10 s. */
-export const MIN_REFRESH_INTERVAL_MS = 10_000;
+/**
+ * Floor for `minIntervalMs`: user-triggered refreshes (after Log call / Add
+ * note) run at most once per 2 s for the caller's own data. Low enough that
+ * open panel (refresh) → submit a form never coalesces away the update.
+ */
+export const MIN_REFRESH_INTERVAL_MS = 2_000;
 
 /** The throttle window a refresh call uses (0 = no throttle). */
 export function refreshIntervalMs(deps: { force?: boolean; minIntervalMs?: number }): number {
