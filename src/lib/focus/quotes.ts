@@ -11,8 +11,6 @@ import { QUOTE_REPLY_NOTE_MAX } from './constants';
 import { refreshForUser } from './generate';
 import {
   activityAt,
-  actorScope,
-  canActFor,
   FocusError,
   inActorContext,
   isUuid,
@@ -27,8 +25,8 @@ export { QUOTE_REPLY_NOTE_MAX };
  * "Client replied" (no Gmail sync): marks the deal's latest sent quote as
  * answered, records a "Quote reply recorded" deal activity (counts as real
  * activity for warm_stale), then force-refreshes the deal owner's reminders
- * after the write commits. The actor must own the deal or have its owner in
- * their report scope (else not_found); viewers are forbidden. A new sent revision starts with empty reply fields.
+ * after the write commits. Matches the app's deal-edit rule (manageDeals +
+ * manageQuotes, deal in the tenant); no owner/scope requirement. Viewers are forbidden. A new sent revision starts with empty reply fields.
  */
 export async function recordQuoteReply(
   actor: FocusActor,
@@ -48,8 +46,6 @@ export async function recordQuoteReply(
   const now = (deps.now ?? (() => new Date()))();
 
   await inActorContext(actor, async () => {
-    const scope = await actorScope(actor);
-
     const { dealId, ownerId } = await tenantTransaction(async (tx) => {
       const [q] = await tx
         .select({
@@ -65,8 +61,6 @@ export async function recordQuoteReply(
         .where(and(eq(quotes.tenantId, actor.tenantId), eq(quotes.id, quoteId)))
         .limit(1);
       if (!q || !q.dealId) throw new FocusError('not_found', 'Quote not found.');
-      // A quote on a deal the actor cannot act for looks the same as a missing one.
-      if (!canActFor(actor, scope, q.ownerId)) throw new FocusError('not_found', 'Quote not found.');
       if (q.status !== 'sent' || !q.sentAt) throw new FocusError('validation', 'Only a sent quote can be marked as replied.');
       if (q.replyRecordedAt) throw new FocusError('validation', 'A reply is already recorded for this quote.');
 

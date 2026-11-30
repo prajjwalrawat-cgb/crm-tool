@@ -6,6 +6,7 @@ import { auth } from '@/lib/auth/server';
 import { displayNameForUser, getUserById } from '@/lib/auth/users';
 import { listUserWorkspaces } from '@/lib/auth/workspaces';
 import { countMyPending } from '@/lib/ai/suggestions/service';
+import { captureError } from '@/lib/observability';
 import { runWithTenantContext } from '@/lib/db-context';
 import { canSeeTeam, headerState } from '@/lib/focus/service';
 import { ensureMembership } from '@/lib/membership';
@@ -58,7 +59,10 @@ export default async function DashboardLayout({
       // Never blocks the layout: on any failure the button is simply hidden.
       membershipP
         .then((m) => (userId && m && m.status === 'active' ? loadFocusConfig(tenant.id, userId, m.role) : null))
-        .catch(() => null),
+        .catch((err) => {
+          captureError(err, { category: 'focus.layout_config', severity: 'low' });
+          return null;
+        }),
     ]);
 
   const persona = personaOf(membership?.role ?? null);

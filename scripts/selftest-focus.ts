@@ -154,6 +154,12 @@ async function main() {
   check('settings patch rejects 0 days', !focusSettingsPatch.safeParse({ warmStaleDays: 0 }).success);
   check('settings patch rejects min>=max', !focusSettingsPatch.safeParse({ warmProbMin: 80, warmProbMax: 40 }).success);
   check('settings patch rejects bad time', !focusSettingsPatch.safeParse({ digestTime: '25:00' }).success);
+  check('digest time accepts :00 and :30', ['00:00', '08:30', '09:00', '23:30'].every((t) => focusSettingsPatch.safeParse({ digestTime: t }).success));
+  check('digest time rejects other minutes', ['08:15', '08:45', '08:01', '23:59'].every((t) => !focusSettingsPatch.safeParse({ digestTime: t }).success));
+  const nanMsg = focusSettingsPatch.safeParse({ warmStaleDays: Number.NaN });
+  check('blank number gets a friendly message', !nanMsg.success && nanMsg.error.issues[0]!.message === 'Enter a whole number between 1 and 90', !nanMsg.success ? nanMsg.error.issues : null);
+  const nanPct = focusSettingsPatch.safeParse({ warmProbMin: Number.NaN, noNextStepGraceDays: 31 });
+  check('friendly messages for pct and grace', !nanPct.success && nanPct.error.issues.every((i) => /^Enter a whole number between \d+ and \d+$/.test(i.message)), !nanPct.success ? nanPct.error.issues : null);
 
   // morning emails (pure render)
   {
@@ -168,7 +174,7 @@ async function main() {
     check('email subject plural', er.renderFocusEmail([mk('a', 'A'), mk('b', 'B'), mk('c', 'C')], ctx).subject === "Today's Focus: 3 deals need you");
     check('email links deal', one.html.includes('href="https://crm.test/dashboard/deals/d1"') && one.text.includes('https://crm.test/dashboard/deals/d1'));
     check('email escapes names', one.html.includes('Big &lt;b&gt;deal&lt;/b&gt; &amp; co') && !one.html.includes('<b>deal'));
-    check('email has reason, company, footer', one.html.includes('No activity for 9 days') && one.html.includes('Acme') && one.html.includes('/dashboard"') && one.html.includes('Manage emails: Settings → Digests'));
+    check('email has reason, company, footer', one.html.includes('No activity for 9 days') && one.html.includes('Acme') && one.html.includes('href="https://crm.test/dashboard?focus=1"') && one.text.includes('https://crm.test/dashboard?focus=1') && one.html.includes('Manage emails: Settings → Digests'));
     const rows = [
       mk('1', 'a', { ownerId: 'x', ownerName: 'X', reasons: [{ type: 'no_next_step', text: 'n', details: {} }] }),
       mk('2', 'b', { ownerId: 'y', ownerName: 'Y' }),

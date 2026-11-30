@@ -1,8 +1,16 @@
 import { z } from 'zod';
 
 const hhmm = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/, 'Use HH:MM');
-const days = (min: number, max: number) => z.number().int().min(min).max(max);
-const pct = z.number().int().min(0).max(100);
+/** Whole number in [min, max]; a blank form field (NaN) gets the same friendly message. */
+const whole = (min: number, max: number) => {
+  const msg = `Enter a whole number between ${min} and ${max}`;
+  return z.number({ error: msg }).int(msg).min(min, msg).max(max, msg);
+};
+const days = whole;
+const pct = whole(0, 100);
+/** The cron runs every 30 minutes, so only :00 and :30 are honoured exactly. */
+export const DIGEST_TIME_RE = /^([01]\d|2[0-3]):(00|30)$/;
+const digestSlot = z.string({ error: 'Pick a time' }).regex(DIGEST_TIME_RE, 'Use a time on the hour or half hour, like 08:00 or 08:30');
 
 /** Patch for reminder_settings; mirrors the DB CHECK constraints. */
 export const focusSettingsPatch = z
@@ -15,7 +23,7 @@ export const focusSettingsPatch = z
     closingSoonDays: days(1, 90),
     quoteUnansweredDays: days(1, 90),
     noNextStepGraceDays: days(0, 30),
-    digestTime: hhmm,
+    digestTime: digestSlot,
     digestEnabled: z.boolean(),
     managerRollupEnabled: z.boolean(),
     quietStart: hhmm.nullable(),

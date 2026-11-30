@@ -130,9 +130,9 @@ export function FocusSettingsForm({ initial }: { initial: FocusSettings }) {
       <div className={box}>
         <label className={label}>
           Morning time
-          <input type="time" className={num} value={time} disabled={pending} onChange={(e) => setTime(e.target.value)} />
+          <input type="time" step={1800} className={num} value={time} disabled={pending} onChange={(e) => setTime(e.target.value)} />
         </label>
-        <p className={help}>When the daily list is built and emailed, in the workspace time zone.</p>
+        <p className={help}>When the daily list is built and emailed, in the workspace time zone. Pick a time on the hour or half hour. Sent within a few minutes of this time.</p>
         {fieldErr('digestTime')}
         <label className={`${label} mt-3`}>
           <input type="checkbox" checked={emailOn} disabled={pending} onChange={(e) => setEmailOn(e.target.checked)} />

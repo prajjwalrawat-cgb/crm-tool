@@ -229,14 +229,15 @@ async function main() {
         return true;
       }
     };
+    check('settings: rejects digestTime 09:15 (not a half-hour slot)', await rejects({ digestTime: '09:15' }));
     check('settings: rejects warmStaleDays 0', await rejects({ warmStaleDays: 0 }));
     check('settings: rejects warmProbMin >= current warmProbMax', await rejects({ warmProbMin: 85 }));
     check('settings: rejects unknown stage', await rejects({ warmStages: ['won'] }));
-    const saved = await inT(A, (tx) => saveFocusSettings(tx, A, { digestTime: '09:15', closingSoonDays: 7 }));
+    const saved = await inT(A, (tx) => saveFocusSettings(tx, A, { digestTime: '09:30', closingSoonDays: 7 }));
     const reread = await inT(A, (tx) => getFocusSettings(tx, A));
     check(
       'settings: save merges and persists',
-      saved.digestTime === '09:15' && reread.digestTime === '09:15' && reread.warmStaleDays === 7 && reread.includeLeads === false,
+      saved.digestTime === '09:30' && reread.digestTime === '09:30' && reread.warmStaleDays === 7 && reread.includeLeads === false,
       reread,
     );
 
@@ -489,7 +490,6 @@ async function main() {
     const q1 = await quote(F, FD.q, { status: 'sent', sentAt: ago(6) });
     const qDraftF = await quote(F, FD.ns, { status: 'draft' });
     const qViewer = await quote(F, FD.viewer, { status: 'sent', sentAt: ago(6) });
-    const qOutside = await quote(F, FD.outside, { status: 'sent', sentAt: ago(6) });
     await generateForTenant(F, { now: at });
 
     type FRow = { id: string; user_id: string; deal_id: string; type: string; status: string; snoozed_until: Date | string | null; dismiss_reason: string | null };
@@ -605,23 +605,21 @@ async function main() {
     const T4 = T(3 * DAY + 70 * MIN);
     const before = (await frem(FD.q)).filter((r) => r.status === 'open').map((r) => r.type).sort().join();
     check('quote deal starts with quote_unanswered + warm_stale', before === 'no_next_step,quote_unanswered,warm_stale', before);
-    check('recordQuoteReply by another rep → not_found', (await errCode(recordQuoteReply(actor('f2'), q1, undefined, deps(T4)))) === 'not_found');
     check('recordQuoteReply by a viewer on their own deal → forbidden',
       (await errCode(recordQuoteReply(actor('fv'), qViewer, undefined, deps(T4)))) === 'forbidden');
-    check('recordQuoteReply by a manager on a deal outside their scope → not_found',
-      (await errCode(recordQuoteReply(actor('fm'), qOutside, undefined, deps(T4)))) === 'not_found');
     check('recordQuoteReply note > 500 → validation', (await errCode(recordQuoteReply(actor('f1'), q1, 'x'.repeat(501), deps(T4)))) === 'validation');
     check('recordQuoteReply on a draft quote → validation', (await errCode(recordQuoteReply(actor('f1'), qDraftF, undefined, deps(T4)))) === 'validation');
     check('recordQuoteReply unknown quote → not_found',
       (await errCode(recordQuoteReply(actor('f1'), '00000000-0000-4000-8000-000000000000', undefined, deps(T4)))) === 'not_found');
     rescored.length = 0;
-    await recordQuoteReply(actor('f1'), q1, '  Client said yes on WhatsApp ', deps(T4));
+    // A teammate (member, not the owner, no reporting line) may record it: same rule as editing the deal.
+    await recordQuoteReply(actor('f2'), q1, '  Client said yes on WhatsApp ', deps(T4));
     const qrow = ((await db.execute(sql`SELECT reply_recorded_at, reply_recorded_by, reply_note FROM quotes WHERE id = ${q1}`)) as unknown as Array<{
       reply_recorded_at: Date | string; reply_recorded_by: string; reply_note: string;
     }>)[0];
     check(
       'recordQuoteReply sets the reply fields',
-      new Date(qrow!.reply_recorded_at).getTime() === T4.getTime() && qrow!.reply_recorded_by === FU.f1 && qrow!.reply_note === 'Client said yes on WhatsApp',
+      new Date(qrow!.reply_recorded_at).getTime() === T4.getTime() && qrow!.reply_recorded_by === FU.f2 && qrow!.reply_note === 'Client said yes on WhatsApp',
       qrow,
     );
     const qlog = (await db.execute(sql`SELECT actor_user_id, metadata FROM activity_logs WHERE tenant_id = ${F} AND entity_type = 'deal'
@@ -629,7 +627,7 @@ async function main() {
     check(
       'recordQuoteReply records a deal activity',
       qlog.length === 1 && qlog[0]!.metadata.kind === 'quote_reply_recorded' && qlog[0]!.metadata.quoteId === q1 &&
-        qlog[0]!.metadata.note === 'Client said yes on WhatsApp' && qlog[0]!.actor_user_id === FU.f1,
+        qlog[0]!.metadata.note === 'Client said yes on WhatsApp' && qlog[0]!.actor_user_id === FU.f2,
       qlog,
     );
     const after = (await frem(FD.q)).filter((r) => r.status === 'open').map((r) => r.type).sort().join();
@@ -643,9 +641,8 @@ async function main() {
     await refreshForUser(F, FU.f1, { now: () => T5, force: true });
     const qAgain = (await frem(FD.q)).filter((r) => r.status === 'open' && r.type === 'quote_unanswered');
     check('a new sent revision fires again', qAgain.length === 1, await frem(FD.q));
-    check('recordQuoteReply by a rep outside the scope → not_found', (await errCode(recordQuoteReply(actor('f3'), q2, undefined, deps(T5)))) === 'not_found');
-    await recordQuoteReply(actor('fm'), q2, undefined, deps(T5));
-    check('manager can record a reply for a rep in scope (owner refreshed)',
+    await recordQuoteReply(actor('f3'), q2, undefined, deps(T5));
+    check("a rep outside the owner's team can record a reply; the owner is refreshed",
       (await frem(FD.q)).filter((r) => r.status === 'open' && r.type === 'quote_unanswered').length === 0);
 
     // ------------------------------------------------------------ Set next step

@@ -27,6 +27,7 @@ import {
   getUpcomingFollowUps,
 } from '@/lib/dashboard/queries';
 import { resolveStageProbabilities } from '@/lib/deals/stage-probability';
+import { captureError } from '@/lib/observability';
 import { getOrgSettings } from '@/lib/org-settings/queries';
 import { pipelineByStageRunner } from '@/lib/reports/queries/pipeline-by-stage';
 import { getMyTasksSummary } from '@/lib/tasks/queries';
@@ -100,9 +101,13 @@ export async function SalesHome({
     readRevenueTrendView({ tenantId, userId }),
     readStageConversionView({ tenantId, userId }),
     readStageDonutView({ tenantId, userId }),
-    // Today's Focus card: stored rows only (the layout's headerState already
-    // ran the refresh check); never blocks the home if focus is unavailable.
-    listToday({ tenantId, userId, role }, 'mine', { skipRefresh: true }).catch(() => null),
+    // Today's Focus card: stored rows only (no refresh here). The layout and
+    // this page render in parallel, so the count can lag the header badge;
+    // the card re-reads once on mount to catch up. Never blocks the home.
+    listToday({ tenantId, userId, role }, 'mine', { skipRefresh: true }).catch((err) => {
+      captureError(err, { category: 'focus.sales_home', severity: 'low' });
+      return null;
+    }),
   ]);
 
   const money = (m: number) =>

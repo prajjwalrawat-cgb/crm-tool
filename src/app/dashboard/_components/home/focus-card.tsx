@@ -6,7 +6,7 @@ import { useEffect, useState } from 'react';
 import type { ReminderType } from '@/lib/focus/types';
 import { countByTopType, REASON_TYPE_LABELS } from '@/lib/focus/ui';
 
-import { FOCUS_UPDATED_EVENT, openFocusPanel, type FocusUpdatedDetail } from '../focus/focus-api';
+import { FOCUS_UPDATED_EVENT, focusApi, openFocusPanel, type FocusListDto, type FocusUpdatedDetail } from '../focus/focus-api';
 
 type ByType = Array<{ type: ReminderType; count: number }>;
 
@@ -18,6 +18,20 @@ type ByType = Array<{ type: ReminderType; count: number }>;
 export function FocusCard({ initialCount, initialByType }: { initialCount: number; initialByType: ByType }) {
   const [count, setCount] = useState(initialCount);
   const [byType, setByType] = useState<ByType>(initialByType);
+
+  // The server-rendered count can lag the header badge (layout and page render
+  // in parallel); read it once on mount so the two agree.
+  useEffect(() => {
+    let cancelled = false;
+    void focusApi<FocusListDto>('/today?view=mine', { method: 'GET' }).then((r) => {
+      if (cancelled || !r.ok) return;
+      setCount(r.data.count);
+      setByType(countByTopType(r.data.rows));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     const onUpdate = (e: Event) => {

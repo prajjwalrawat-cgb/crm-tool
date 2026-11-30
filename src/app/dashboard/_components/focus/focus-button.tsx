@@ -7,7 +7,7 @@ import { createPortal } from 'react-dom';
 import type { TenantCurrencyContext } from '@/lib/currency/format';
 import { badgeText } from '@/lib/focus/ui';
 
-import { FOCUS_OPEN_EVENT, focusApi } from './focus-api';
+import { FOCUS_OPEN_EVENT, focusApi, openFocusPanel } from './focus-api';
 import { FocusPanel } from './focus-panel';
 import type { FocusRowPerms } from './focus-row';
 
@@ -69,6 +69,20 @@ export function FocusButton({ config }: { config: FocusConfig }) {
     autoRef.current = true;
     setOpen(true);
   }, [config.autoOpen]);
+
+  // Email deep link: /dashboard?focus=1 opens the panel (even if already shown
+  // today), then drops the param so a reload does not reopen it.
+  useEffect(() => {
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.get('focus') !== '1') return;
+      url.searchParams.delete('focus');
+      window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash);
+      openFocusPanel();
+    } catch {
+      // Ignore: the button still works.
+    }
+  }, []);
 
   useEffect(() => {
     if (!open || markedRef.current) return;
