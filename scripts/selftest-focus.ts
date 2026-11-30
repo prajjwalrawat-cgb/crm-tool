@@ -38,7 +38,7 @@ const quote = (over: Partial<NonNullable<DealFacts['latestQuote']>> = {}) => ({
   id: 'q1', status: 'sent', sentAt: ago(5), replyRecordedAt: null, inboundSince: false, ...over,
 });
 
-function main() {
+async function main() {
   // warmth
   check('warm by stage', isWarm(deal({ stage: 'proposal', probability: 10 }), S));
   check('warm by probability 40 yes', isWarm(deal({ probability: 40 }), S));
@@ -155,9 +155,38 @@ function main() {
   check('settings patch rejects min>=max', !focusSettingsPatch.safeParse({ warmProbMin: 80, warmProbMax: 40 }).success);
   check('settings patch rejects bad time', !focusSettingsPatch.safeParse({ digestTime: '25:00' }).success);
 
+  // morning emails (pure render)
+  {
+    const er = await import('../src/lib/focus/email-render');
+    const ctx = { appUrl: 'https://crm.test', tenantCurrency: 'INR' };
+    const mk = (id: string, name: string, o: Partial<import('../src/lib/focus/rows').DealRow> = {}): import('../src/lib/focus/rows').DealRow => ({
+      dealId: id, name, companyName: 'Acme', amountMinor: 500000, currency: 'INR', stage: 'proposal', ownerId: 'u1', ownerName: 'Rep One',
+      reasons: [{ type: 'warm_stale', text: 'No activity for 9 days', details: {} }], topType: 'warm_stale', lastActivityDays: 9, nextStep: null, ...o,
+    });
+    const one = er.renderFocusEmail([mk('d1', 'Big <b>deal</b> & co')], ctx);
+    check('email subject singular', one.subject === "Today's Focus: 1 deal needs you", one.subject);
+    check('email subject plural', er.renderFocusEmail([mk('a', 'A'), mk('b', 'B'), mk('c', 'C')], ctx).subject === "Today's Focus: 3 deals need you");
+    check('email links deal', one.html.includes('href="https://crm.test/dashboard/deals/d1"') && one.text.includes('https://crm.test/dashboard/deals/d1'));
+    check('email escapes names', one.html.includes('Big &lt;b&gt;deal&lt;/b&gt; &amp; co') && !one.html.includes('<b>deal'));
+    check('email has reason, company, footer', one.html.includes('No activity for 9 days') && one.html.includes('Acme') && one.html.includes('/dashboard"') && one.html.includes('Manage emails: Settings → Digests'));
+    const rows = [
+      mk('1', 'a', { ownerId: 'x', ownerName: 'X', reasons: [{ type: 'no_next_step', text: 'n', details: {} }] }),
+      mk('2', 'b', { ownerId: 'y', ownerName: 'Y' }),
+      mk('3', 'c', { ownerId: 'y', ownerName: 'Y' }),
+      mk('4', 'd', { ownerId: 'z', ownerName: 'Z <i>', currency: 'USD', amountMinor: 999 }),
+      mk('5', 'e', { ownerId: 'z', ownerName: 'Z <i>', amountMinor: null }),
+    ];
+    const ru = er.buildRollup(rows, 'INR');
+    check('rollup ranks by stale warm then open', ru.reps.map((r) => r.userId).join() === 'y,z,x', ru.reps);
+    check('rollup value at risk tenant currency only', ru.valueAtRiskMinor === 1500000 && ru.otherCurrencyDeals === 1, ru);
+    const rr = er.renderFocusRollup(ru, ctx);
+    check('rollup subject + other currencies + escaping', rr.subject === 'Team focus: 3 reps with deals needing attention' && rr.html.includes('+1 deal in other currencies') && rr.html.includes('Z &lt;i&gt;'));
+    check('rollup subject singular', er.rollupSubject(1) === 'Team focus: 1 rep with deals needing attention');
+  }
+
   for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${!r.ok && r.detail ? `  ${r.detail}` : ''}`);
   const passed = results.filter((r) => r.ok).length;
   console.log(`\nfocus selftest: ${passed} passed, ${results.length - passed} failed`);
   process.exit(exitCode);
 }
-main();
+main().catch((e) => { console.error(e); process.exit(1); });

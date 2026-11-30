@@ -65,6 +65,7 @@ import {
   regenerateEmbeddingHandler,
 } from './regenerate-embedding';
 import { fieldRiskScan } from './field';
+import { focusDaily } from './focus';
 import { prospectEnrich, prospectEnrichHandler, prospectMaintenanceDaily } from './prospects';
 import { notificationsRetention } from './notifications-retention';
 import { relationshipSignalsDerive } from './relationship-signals-derive';
@@ -111,6 +112,7 @@ export {
   dealRiskNightly,
   dealScoresNightly,
   fieldRiskScan,
+  focusDaily,
   forecastSnapshotWeekly,
   gmailSync,
   holdRevisitDaily,

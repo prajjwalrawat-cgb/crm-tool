@@ -130,7 +130,7 @@ function shortDate(ymd: string): string {
 }
 
 /** Open reminders for `userIds` (null = whole tenant) as per-deal rows. */
-async function readRows(
+export async function readRows(
   tx: Tx,
   tenantId: string,
   userIds: string[] | null,

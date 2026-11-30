@@ -5,9 +5,10 @@ import { toast } from 'sonner';
 
 import { setDigestMuteAction } from '../actions';
 
-const ITEMS: Array<{ key: 'daily' | 'weekly' | 'all'; label: string; help: string }> = [
+const ITEMS: Array<{ key: 'daily' | 'weekly' | 'all' | 'focus'; label: string; help: string }> = [
   { key: 'daily', label: 'Daily digest', help: 'Every day at 09:00: yesterday vs the day before, SLA breaches, stale leads, top and bottom rep.' },
   { key: 'weekly', label: 'Weekly digest', help: 'Mondays at 09:00: last week vs the week before, funnel, lead sources.' },
+  { key: 'focus', label: "Today's Focus email", help: 'The morning email listing the deals that need you.' },
   { key: 'all', label: 'All report emails', help: 'Mute every scheduled report email, including saved reports.' },
 ];
 

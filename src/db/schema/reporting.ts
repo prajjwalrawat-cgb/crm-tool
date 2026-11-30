@@ -151,7 +151,7 @@ export const reportDigestRuns = pgTable(
   (t) => [primaryKey({ columns: [t.tenantId, t.digestKey, t.recipientUserId, t.period] })],
 );
 
-export const DIGEST_MUTE_KINDS = ['daily', 'weekly', 'all'] as const;
+export const DIGEST_MUTE_KINDS = ['daily', 'weekly', 'all', 'focus'] as const;
 export type DigestMuteKind = (typeof DIGEST_MUTE_KINDS)[number];
 
 export const reportDigestMutes = pgTable(

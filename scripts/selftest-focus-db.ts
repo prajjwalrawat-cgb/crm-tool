@@ -722,6 +722,82 @@ async function main() {
     const ub = await gUntil(gB);
     check('DST: snooze 1d → local 00:00 EST on 2026-03-08', ua.length === 1 && ua[0] === '2026-03-08T05:00:00.000Z', ua);
     check('DST: snooze 3d → local 00:00 EDT on 2026-03-10', ub.length === 1 && ub[0] === '2026-03-10T04:00:00.000Z', ub);
+
+    // ------------------------------------------------------------ morning cron + emails (Task 5)
+    {
+      const daily = await import('../src/lib/focus/daily');
+      const { setMute } = await import('../src/lib/reports/manager/digest');
+      const H = await mk('daily');
+      const J = await mk('catchup');
+      const K = await mk('disabled');
+      extraTenants.push(H, J, K);
+      const hu = { adm: uid('hadm'), h1: uid('hh1'), h2: uid('hh2'), h3: uid('hh3'), j1: uid('hj1'), k1: uid('hk1') };
+      await db.insert(s.users).values(Object.values(hu).map((id) => ({ id, email: `${id}@example.test`, firstName: 'X', lastName: 'Zz' })));
+      await db.insert(s.memberships).values([
+        { tenantId: H, userId: hu.adm, role: 'admin' as const },
+        { tenantId: H, userId: hu.h1, role: 'member' as const },
+        { tenantId: H, userId: hu.h2, role: 'member' as const },
+        { tenantId: H, userId: hu.h3, role: 'member' as const },
+        { tenantId: J, userId: hu.j1, role: 'member' as const },
+        { tenantId: K, userId: hu.k1, role: 'member' as const },
+      ]);
+      const deal2 = async (t: string, name: string, owner: string) =>
+        db.execute(sql`INSERT INTO deals (tenant_id, name, stage, owner_id, amount_minor, created_at)
+          VALUES (${t}, ${'ZZ ' + name}, 'qualified'::deal_stage, ${owner}, 100000, ${ts(ago(30))})`);
+      await deal2(H, 'h1a', hu.h1);
+      await deal2(H, 'h1b', hu.h1);
+      await deal2(H, 'h2a', hu.h2);
+      await deal2(H, 'h3a', hu.h3);
+      await deal2(J, 'j1a', hu.j1);
+      await deal2(K, 'k1a', hu.k1);
+      // Kolkata (default tz) digest_time default 08:30
+      for (const t of [H, J, K]) {
+        await db.execute(sql`INSERT INTO organization_settings (tenant_id, timezone) VALUES (${t}, 'Asia/Kolkata')
+          ON CONFLICT (tenant_id) DO UPDATE SET timezone = EXCLUDED.timezone`);
+      }
+      await inT(K, (tx) => saveFocusSettings(tx, K, { digestEnabled: false }));
+
+      const T = (iso: string) => new Date(iso);
+      const has = async (iso: string, t: string) => (await daily.dueTenants(T(iso))).includes(t);
+      check('dueTenants: not before local digest_time (07:30 IST)', !(await has('2026-12-10T02:00:00Z', H)));
+      check('dueTenants: due at 09:00 IST', await has('2026-12-10T03:30:00Z', H));
+      check('dueTenants: catch-up later the same local day (11:00 IST, never run)', await has('2026-12-10T05:30:00Z', J));
+      check('dueTenants: not after local midnight (00:01 IST next day, before digest_time)', !(await has('2026-12-10T18:31:00Z', J)));
+
+      const sent: Array<{ to: string; subject: string; html: string | null }> = [];
+      const send = async (m: { to: string[]; subject: string; html: string | null }) => {
+        sent.push({ to: m.to[0]!, subject: m.subject, html: m.html });
+        return { status: 'accepted' as const, providerMessageId: null };
+      };
+      const NOWH = T('2026-12-10T03:30:00Z');
+      const r1 = await daily.runFocusDaily(H, { now: () => NOWH });
+      check('runFocusDaily: first run generates', r1.ran === true && (r1.generated?.created ?? 0) >= 4, r1);
+      const r2 = await daily.runFocusDaily(H, { now: () => NOWH });
+      check('generate claim prevents a second run the same day', r2.ran === false, r2);
+      check('dueTenants: claimed tenant not due again that day', !(await has('2026-12-10T10:00:00Z', H)));
+      check('dueTenants: next local date is a new period', await has('2026-12-11T03:30:00Z', H));
+
+      await inT(H, () => setMute(H, hu.h3, 'focus', true));
+      const e1 = await daily.sendFocusEmails(H, { now: () => NOWH, send });
+      const toH = sent.map((x) => x.to).sort();
+      check('emails: reps h1,h2 + admin rollup; muted h3 skipped', JSON.stringify(toH) === JSON.stringify([`${hu.adm}@example.test`, `${hu.h1}@example.test`, `${hu.h2}@example.test`].sort()), toH);
+      check('emails: counts', e1.reps === 2 && e1.managers === 1, e1);
+      const h1mail = sent.find((x) => x.to.startsWith(hu.h1));
+      check('rep email subject plural', h1mail?.subject === "Today's Focus: 2 deals need you", h1mail?.subject);
+      const h2mail = sent.find((x) => x.to.startsWith(hu.h2));
+      check('rep email subject singular', h2mail?.subject === "Today's Focus: 1 deal needs you", h2mail?.subject);
+      check('rollup subject counts 3 reps', sent.some((x) => x.subject === 'Team focus: 3 reps with deals needing attention'), sent.map((x) => x.subject));
+      const before = sent.length;
+      await daily.sendFocusEmails(H, { now: () => NOWH, send });
+      check('emails once per recipient per day (retry sends nothing)', sent.length === before, sent.length);
+      await daily.sendFocusEmails(H, { now: () => T('2026-12-11T03:30:00Z'), send });
+      check('emails again on a new local day', sent.length > before, sent.length);
+
+      await daily.runFocusDaily(K, { now: () => NOWH });
+      const kBefore = sent.length;
+      const ek = await daily.sendFocusEmails(K, { now: () => NOWH, send });
+      check('digestEnabled false skips emails', sent.length === kBefore && ek.reps === 0, ek);
+    }
   } finally {
     await db.execute(sql`DELETE FROM tenants WHERE id IN (${A}, ${B})`);
     for (const x of extraTenants) await db.execute(sql`DELETE FROM tenants WHERE id = ${x}`);

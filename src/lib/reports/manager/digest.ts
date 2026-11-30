@@ -3,7 +3,7 @@ import 'server-only';
 import { sql } from 'drizzle-orm';
 
 import { db } from '@/db';
-import type { MembershipRole, SavedReportSchedule } from '@/db/schema';
+import type { DigestMuteKind, MembershipRole, SavedReportSchedule } from '@/db/schema';
 import { tenantTransaction } from '@/lib/db-context';
 import { getEmailProvider, getSenderIdentity } from '@/lib/email/providers/factory';
 import { captureError, logger } from '@/lib/observability';
@@ -37,7 +37,7 @@ import { addDays, compareRange, localDay, localWeekdayHour, resolveRange, weekSt
 const DIGEST_HOUR = 9;
 const MANAGER_ROLES: MembershipRole[] = ['owner', 'admin', 'manager'];
 
-function appUrl(path: string): string {
+export function appUrl(path: string): string {
   const base = (process.env.APP_URL ?? process.env.NEXT_PUBLIC_APP_URL ?? 'http://localhost:3000').replace(/\/$/, '');
   return `${base}${path}`;
 }
@@ -75,7 +75,7 @@ export async function claimDigest(tenantId: string, digestKey: string, recipient
   return rows.length > 0;
 }
 
-async function finishDigest(tenantId: string, digestKey: string, recipient: string, period: string, status: 'sent' | 'failed' | 'skipped', error?: string) {
+export async function finishDigest(tenantId: string, digestKey: string, recipient: string, period: string, status: 'sent' | 'failed' | 'skipped', error?: string) {
   await tenantTransaction((tx) =>
     tx.execute(sql`
       UPDATE report_digest_runs SET status = ${status}, error = ${error ?? null}, sent_at = now()
@@ -304,7 +304,7 @@ export async function listMutes(tenantId: string, userId: string): Promise<strin
   return rows.map((r) => r.digest);
 }
 
-export async function setMute(tenantId: string, userId: string, digest: 'daily' | 'weekly' | 'all', muted: boolean): Promise<void> {
+export async function setMute(tenantId: string, userId: string, digest: DigestMuteKind, muted: boolean): Promise<void> {
   await tenantTransaction((tx) =>
     muted
       ? tx.execute(sql`INSERT INTO report_digest_mutes (tenant_id, user_id, digest) VALUES (${tenantId}::uuid, ${userId}, ${digest}) ON CONFLICT DO NOTHING`)
