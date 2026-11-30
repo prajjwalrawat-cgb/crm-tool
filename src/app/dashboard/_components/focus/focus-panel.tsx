@@ -11,8 +11,7 @@ import { FocusRow, type FocusRowPerms } from './focus-row';
 
 type View = 'mine' | 'team';
 
-async function fetchList(v: View, refresh = false): Promise<FocusApiResult<FocusListDto>> {
-  if (refresh) await focusApi('/refresh');
+function fetchList(v: View): Promise<FocusApiResult<FocusListDto>> {
   return focusApi<FocusListDto>(`/today?view=${v}`, { method: 'GET' });
 }
 
@@ -71,9 +70,9 @@ export function FocusPanel({
   // State is only set once the fetch resolves; callers that want the spinner
   // set `loading` themselves (event handlers).
   const load = useCallback(
-    async (v: View, opts: { refresh?: boolean } = {}) => {
+    async (v: View) => {
       const req = ++reqRef.current;
-      apply(v, req, await fetchList(v, opts.refresh));
+      apply(v, req, await fetchList(v));
     },
     [apply],
   );
@@ -86,7 +85,8 @@ export function FocusPanel({
   useEffect(() => {
     closeRef.current?.focus();
     const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      // Menus, the next-step dialog and inline forms claim their own Escape.
+      if (e.key === 'Escape' && !e.defaultPrevented) onClose();
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
@@ -115,11 +115,11 @@ export function FocusPanel({
     }
   }
 
-  async function onActed(opts: { removed?: boolean; refresh?: boolean }, dealId: string) {
+  async function onActed(opts: { removed?: boolean }, dealId: string) {
     if (opts.removed) {
       setData((d) => (d ? { ...d, rows: d.rows.filter((r) => r.dealId !== dealId), count: Math.max(0, d.count - 1) } : d));
     }
-    await load('mine', { refresh: opts.refresh });
+    await load('mine');
   }
 
   const rows = data?.rows ?? [];
@@ -196,7 +196,16 @@ export function FocusPanel({
         ) : null}
 
         <div className="flex-1 overflow-y-auto" aria-busy={loading}>
-          {error ? (
+          {error && data ? (
+            // A failed background refetch keeps the rows we have.
+            <div role="alert" className="flex items-center justify-between gap-2 border-b border-rose-100 bg-rose-50 px-4 py-2 text-[12px] text-rose-700 dark:border-rose-500/20 dark:bg-rose-500/10 dark:text-rose-300">
+              <span>{error}</span>
+              <button type="button" onClick={reload} className="font-medium underline">
+                Try again
+              </button>
+            </div>
+          ) : null}
+          {error && !data ? (
             <div className="px-4 py-6 text-center">
               <p role="alert" className="text-[13px] text-rose-600 dark:text-rose-400">
                 {error}

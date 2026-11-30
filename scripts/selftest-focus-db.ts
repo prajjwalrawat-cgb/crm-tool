@@ -699,6 +699,23 @@ async function main() {
     check('shouldAutoOpen true again the next local day', (await svc.shouldAutoOpen(actor('f1'), deps(nextDay))) === true);
     check('shouldAutoOpen false with no open deals', (await svc.shouldAutoOpen(actor('fa'), deps(nextDay))) === false);
 
+    // ------------------------------------------------------------ headerState / skipRefresh / refreshAfterActivity
+    const hs1 = await svc.headerState(actor('f1'), deps(nextDay));
+    const cnt1 = await svc.countOpenDeals(actor('f1'), deps(nextDay));
+    check('headerState count = countOpenDeals, autoOpen before shown', hs1.count === cnt1 && hs1.count > 0 && hs1.autoOpen === true, { hs1, cnt1 });
+    await svc.markPanelShown(actor('f1'), deps(nextDay));
+    check('headerState autoOpen false after shown', (await svc.headerState(actor('f1'), deps(new Date(nextDay.getTime() + MIN)))).autoOpen === false);
+    const hsA = await svc.headerState(actor('fa'), deps(nextDay));
+    check('headerState with nothing open', hsA.count === 0 && hsA.autoOpen === false, hsA);
+    const hsBefore = (await svc.listToday(actor('f1'), 'mine', { ...deps(nextDay), skipRefresh: true })).refreshedAt;
+    const hsLater = new Date(nextDay.getTime() + 30 * MIN);
+    const skipped = await svc.listToday(actor('f1'), 'mine', { ...deps(hsLater), skipRefresh: true });
+    check('listToday skipRefresh does not refresh', String(skipped.refreshedAt) === String(hsBefore), { before: hsBefore, after: skipped.refreshedAt });
+    const fresh = await svc.listToday(actor('f1'), 'mine', deps(hsLater));
+    check('listToday mine refreshes after the throttle', fresh.refreshedAt?.getTime() === hsLater.getTime(), fresh.refreshedAt);
+    check('refreshAfterActivity coalesces within 10 s', (await svc.refreshAfterActivity(actor('f1'), deps(new Date(hsLater.getTime() + 5_000)))) === false);
+    check('refreshAfterActivity runs after 10 s', (await svc.refreshAfterActivity(actor('f1'), deps(new Date(hsLater.getTime() + 11_000)))) === true);
+
     // ------------------------------------------------------------ snooze across a DST change (America/New_York)
     const G = await mk('dst');
     extraTenants.push(G);

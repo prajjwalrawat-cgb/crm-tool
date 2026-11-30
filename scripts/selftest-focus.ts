@@ -211,6 +211,8 @@ async function main() {
     check('ui quoteIdOf none', ui.quoteIdOf({ reasons: [{ type: 'warm_stale', text: '', details: {} }] }) === null && ui.quoteIdOf({ reasons: [{ type: 'quote_unanswered', text: '', details: {} }] }) === null);
     check('ui badge', ui.badgeText(0) === null && ui.badgeText(-1) === null && ui.badgeText(3) === '3' && ui.badgeText(120) === '99+');
 
+    const { refreshIntervalMs } = await import('../src/lib/focus/constants');
+    check('refresh interval: default 5 min, force 0, floor 10 s', refreshIntervalMs({}) === 300_000 && refreshIntervalMs({ force: true }) === 0 && refreshIntervalMs({ minIntervalMs: 0 }) === 10_000 && refreshIntervalMs({ minIntervalMs: 60_000 }) === 60_000);
     const st = (e: unknown) => http.focusErrorResponse(e).status;
     check('http FocusError → 403/404/400', st(new FocusError('forbidden', 'x')) === 403 && st(new FocusError('not_found', 'x')) === 404 && st(new FocusError('validation', 'x')) === 400);
     check('http unknown error → 500', st(new Error('boom')) === 500);

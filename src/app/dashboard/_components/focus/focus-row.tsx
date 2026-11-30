@@ -15,10 +15,8 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import Link from 'next/link';
-import { useId, useRef, useState, type FormEvent } from 'react';
+import { useId, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 
-import { logDealActivityAction } from '@/app/dashboard/deals/[id]/actions';
-import { createNoteAction } from '@/app/dashboard/notes/actions';
 import { formatCompactTenantCurrency, type TenantCurrencyContext } from '@/lib/currency/format';
 import {
   DISMISS_REASON_LABELS,
@@ -31,6 +29,7 @@ import type { DealRow } from '@/lib/focus/rows';
 import type { ReminderType } from '@/lib/focus/types';
 import { lastActivityLabel, nextStepLabel, quoteIdOf, SNOOZE_OPTIONS, tenantToday } from '@/lib/focus/ui';
 
+import { focusAddNoteAction, focusLogCallAction } from './actions';
 import { focusApi } from './focus-api';
 import { FocusMenu } from './focus-menu';
 import { NextStepDialog } from './next-step-dialog';
@@ -78,8 +77,8 @@ export function FocusRow({
   perms: FocusRowPerms;
   /** Team view: the rep's last refresh, already formatted 'HH:MM' (null = not yet). */
   updatedAt?: string | null;
-  /** After a successful action. `removed`: hide the row now; `refresh`: force the caller's refresh first. */
-  onActed: (opts: { removed?: boolean; refresh?: boolean }) => Promise<void> | void;
+  /** After a successful action (server already refreshed). `removed`: hide the row now. */
+  onActed: (opts: { removed?: boolean }) => Promise<void> | void;
 }) {
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -91,7 +90,7 @@ export function FocusRow({
   const quoteId = quoteIdOf(row);
   const busy = pending !== null;
 
-  async function run(label: string, fn: () => Promise<{ ok: boolean; error?: string }>, after: { removed?: boolean; refresh?: boolean }) {
+  async function run(label: string, fn: () => Promise<{ ok: boolean; error?: string }>, after: { removed?: boolean }) {
     if (pendingRef.current) return;
     pendingRef.current = true;
     setPending(label);
@@ -228,9 +227,9 @@ export function FocusRow({
               onCancel={() => setMode(null)}
               onSubmit={(occurredAt, notes) =>
                 run('call', async () => {
-                  const r = await logDealActivityAction({ dealId: row.dealId, type: 'call', occurredAt, notes: notes || null });
+                  const r = await focusLogCallAction({ dealId: row.dealId, occurredAt, notes: notes || null });
                   return r.ok ? { ok: true } : { ok: false, error: r.message };
-                }, { refresh: true })
+                }, {})
               }
             />
           ) : null}
@@ -244,9 +243,9 @@ export function FocusRow({
               onCancel={() => setMode(null)}
               onSubmit={(body) =>
                 run('note', async () => {
-                  const r = await createNoteAction({ body, entityType: 'deal', entityId: row.dealId });
+                  const r = await focusAddNoteAction({ dealId: row.dealId, body });
                   return r.ok ? { ok: true } : { ok: false, error: r.message };
-                }, { refresh: true })
+                }, {})
               }
             />
           ) : null}
@@ -313,6 +312,7 @@ function LogCallForm({
   return (
     <form
       className="mt-2 space-y-2 rounded-md border border-slate-200 bg-slate-50/60 p-2.5 dark:border-[#262626] dark:bg-[#111111]"
+      onKeyDown={(e) => escapeCancels(e, busy, onCancel)}
       onSubmit={(e: FormEvent) => {
         e.preventDefault();
         if (!busy) onSubmit(date, notes.trim());
@@ -357,6 +357,7 @@ function TextForm({
   return (
     <form
       className="mt-2 space-y-2 rounded-md border border-slate-200 bg-slate-50/60 p-2.5 dark:border-[#262626] dark:bg-[#111111]"
+      onKeyDown={(e) => escapeCancels(e, busy, onCancel)}
       onSubmit={(e: FormEvent) => {
         e.preventDefault();
         const t = text.trim();
@@ -371,6 +372,14 @@ function TextForm({
       <FormButtons busy={busy} submitLabel={submitLabel} onCancel={onCancel} />
     </form>
   );
+}
+
+/** Escape inside an inline form cancels that form only; the panel stays open. */
+function escapeCancels(e: KeyboardEvent<HTMLFormElement>, busy: boolean, onCancel: () => void) {
+  if (e.key !== 'Escape') return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (!busy) onCancel();
 }
 
 function FormButtons({ busy, submitLabel, onCancel }: { busy: boolean; submitLabel: string; onCancel: () => void }) {

@@ -6,6 +6,7 @@ import { memberships, organizationSettings, userFocusState, userReminders } from
 import { runWithSystemContext, tenantTransaction } from '@/lib/db-context';
 import { isValidTz, localDay } from '@/lib/reports/manager/time';
 
+import { MIN_REFRESH_INTERVAL_MS, REFRESH_THROTTLE_MS, refreshIntervalMs } from './constants';
 import { diffReminders, type ExistingReminder } from './lifecycle';
 import { loadDealFacts } from './load';
 import { evaluateDeal } from './rules';
@@ -16,12 +17,22 @@ const DAY_MS = 86_400_000;
 /** Done reminders older than this cannot block a re-create (lifecycle DONE_COMEBACK_DAYS). */
 const DONE_LOOKBACK_MS = 3 * DAY_MS;
 /** Per-user refresh throttle. */
-export const REFRESH_THROTTLE_MS = 5 * 60_000;
+export { REFRESH_THROTTLE_MS };
 const DEFAULT_TZ = 'Asia/Kolkata';
 
 export type GenerateResult = { users: number; created: number; resolved: number; reopened: number };
 export type GenerateDeps = { now?: () => Date };
-export type RefreshDeps = GenerateDeps & { force?: boolean };
+export type RefreshDeps = GenerateDeps & {
+  /** Skip the throttle entirely (internal callers after their own write). */
+  force?: boolean;
+  /**
+   * Use this throttle instead of REFRESH_THROTTLE_MS (floored at
+   * MIN_REFRESH_INTERVAL_MS) so rapid user-triggered repeats coalesce.
+   */
+  minIntervalMs?: number;
+};
+
+export { MIN_REFRESH_INTERVAL_MS, refreshIntervalMs };
 
 type Tx = Parameters<Parameters<typeof tenantTransaction>[0]>[0];
 
@@ -241,13 +252,15 @@ export async function generateForTenant(tenantId: string, deps: GenerateDeps = {
 
 /**
  * Refresh one user's reminders, throttled: skipped (returns false) when the
- * user was refreshed less than 5 minutes ago, unless `force`. Must not be
+ * user was refreshed less than 5 minutes ago (or `minIntervalMs`, floored at
+ * 10 s), unless `force`. Must not be
  * called inside an open tenantTransaction.
  */
 export async function refreshForUser(tenantId: string, userId: string, deps: RefreshDeps = {}): Promise<boolean> {
   const now = (deps.now ?? (() => new Date()))();
   return runWithSystemContext(tenantId, async () => {
-    if (!deps.force) {
+    const interval = refreshIntervalMs(deps);
+    if (interval > 0) {
       const [st] = await tenantTransaction((tx) =>
         tx
           .select({ at: userFocusState.lastRefreshedAt })
@@ -255,7 +268,7 @@ export async function refreshForUser(tenantId: string, userId: string, deps: Ref
           .where(and(eq(userFocusState.tenantId, tenantId), eq(userFocusState.userId, userId)))
           .limit(1),
       );
-      if (st?.at && now.getTime() - st.at.getTime() < REFRESH_THROTTLE_MS) return false;
+      if (st?.at && now.getTime() - st.at.getTime() < interval) return false;
     }
     await run(tenantId, [userId], now);
     return true;

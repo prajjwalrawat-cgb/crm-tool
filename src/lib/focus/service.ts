@@ -17,12 +17,13 @@ import { queueDealScoreRecompute } from '@/lib/deals/scoring/queue';
 import { can } from '@/lib/rbac';
 import { getTenantTz } from '@/lib/reports/manager/rollup';
 import { scopeIncludes, scopeUsers, textArray, type ReportScope } from '@/lib/reports/manager/scope';
-import { addDays, dayStartUtc, localDay } from '@/lib/reports/manager/time';
+import { addDays, dayStartUtc, isValidTz, localDay } from '@/lib/reports/manager/time';
 
 import { loadActivity, uuidArrayParam } from './activity';
 import {
   DISMISS_REASONS,
   FocusError,
+  MIN_REFRESH_INTERVAL_MS,
   NEXT_STEP_MAX,
   SNOOZE_DAYS,
   type DismissReason,
@@ -76,6 +77,7 @@ export type FocusList = {
 };
 
 const DAY_MS = 86_400_000;
+const DEFAULT_TZ = 'Asia/Kolkata';
 const TEAM_ROLES: MembershipRole[] = ['owner', 'admin', 'manager'];
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -211,16 +213,21 @@ async function refreshedAtOf(tx: Tx, tenantId: string, userId: string): Promise<
 /**
  * The panel list. 'mine' refreshes the actor first (throttled); 'team'
  * (owner/admin/manager only) is read-only over the actor's report scope and
- * never refreshes reps.
+ * never refreshes reps. `skipRefresh` reads 'mine' as stored (the Sales-home
+ * card: the layout's headerState already ran the refresh check).
  */
-export async function listToday(actor: FocusActor, view: 'mine' | 'team', deps: FocusDeps = {}): Promise<FocusList> {
+export async function listToday(
+  actor: FocusActor,
+  view: 'mine' | 'team',
+  deps: FocusDeps & { skipRefresh?: boolean } = {},
+): Promise<FocusList> {
   const now = clock(deps);
   return inActorContext(actor, async () => {
     let scope: ReportScope | null = null;
     if (view === 'team') {
       if (!canSeeTeam(actor.role)) throw new FocusError('forbidden', 'Only managers can see the team view.');
       scope = await scopeUsers(actor);
-    } else {
+    } else if (!deps.skipRefresh) {
       await refreshForUser(actor.tenantId, actor.userId, { now: () => now });
     }
     const tz = await getTenantTz(actor.tenantId);
@@ -264,6 +271,44 @@ export async function countOpenDeals(actor: FocusActor, deps: FocusDeps = {}): P
     await refreshForUser(actor.tenantId, actor.userId, { now: () => now });
     return tenantTransaction((tx) => countOpen(tx, actor.tenantId, actor.userId));
   });
+}
+
+export type HeaderState = { count: number; autoOpen: boolean };
+
+/**
+ * Everything the dashboard header needs, per request: one throttled refresh
+ * check, then ONE query for the open-deal count, panel_last_shown_on and the
+ * tenant timezone. autoOpen = ≥1 open deal and not shown on tenant-local today.
+ */
+export async function headerState(actor: FocusActor, deps: FocusDeps = {}): Promise<HeaderState> {
+  const now = clock(deps);
+  return inActorContext(actor, async () => {
+    await refreshForUser(actor.tenantId, actor.userId, { now: () => now });
+    return tenantTransaction(async (tx) => {
+      const [r] = (await tx.execute(sql`
+        SELECT
+          (SELECT count(DISTINCT r.deal_id)::int
+             FROM user_reminders r
+             JOIN deals d ON d.id = r.deal_id AND d.tenant_id = r.tenant_id AND d.deleted_at IS NULL AND d.owner_id = r.user_id
+            WHERE r.tenant_id = ${actor.tenantId}::uuid AND r.user_id = ${actor.userId} AND r.status = 'open') AS n,
+          (SELECT s.panel_last_shown_on::text FROM user_focus_state s
+            WHERE s.tenant_id = ${actor.tenantId}::uuid AND s.user_id = ${actor.userId}) AS shown_on,
+          (SELECT o.timezone FROM organization_settings o WHERE o.tenant_id = ${actor.tenantId}::uuid) AS tz
+      `)) as unknown as Array<{ n: number | null; shown_on: string | null; tz: string | null }>;
+      const count = Number(r?.n ?? 0);
+      const tz = r?.tz && isValidTz(r.tz) ? r.tz : DEFAULT_TZ;
+      return { count, autoOpen: count > 0 && r?.shown_on !== localDay(now, tz) };
+    });
+  });
+}
+
+/**
+ * After the user logs a call / adds a note from the panel: refresh their own
+ * reminders, throttled at the 10 s floor so rapid repeats coalesce.
+ */
+export async function refreshAfterActivity(actor: Pick<FocusActor, 'tenantId' | 'userId'>, deps: FocusDeps = {}): Promise<boolean> {
+  const now = clock(deps);
+  return refreshForUser(actor.tenantId, actor.userId, { now: () => now, minIntervalMs: MIN_REFRESH_INTERVAL_MS });
 }
 
 function validateAction(action: DealAction): void {

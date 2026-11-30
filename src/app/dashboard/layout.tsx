@@ -7,7 +7,7 @@ import { displayNameForUser, getUserById } from '@/lib/auth/users';
 import { listUserWorkspaces } from '@/lib/auth/workspaces';
 import { countMyPending } from '@/lib/ai/suggestions/service';
 import { runWithTenantContext } from '@/lib/db-context';
-import { canSeeTeam, countOpenDeals, shouldAutoOpen } from '@/lib/focus/service';
+import { canSeeTeam, headerState } from '@/lib/focus/service';
 import { ensureMembership } from '@/lib/membership';
 import { listNotificationsForUser } from '@/lib/notifications/queries';
 import { getOrgSettings } from '@/lib/org-settings/queries';
@@ -54,8 +54,7 @@ export default async function DashboardLayout({
       userId
         ? runWithTenantContext({ tenantId: tenant.id, userId }, () => countMyPending(tenant.id, userId)).catch(() => 0)
         : Promise.resolve(0),
-      // Today's Focus header button: one countOpenDeals + one shouldAutoOpen
-      // (in that order, so the second sees the first's throttled refresh).
+      // Today's Focus header button (headerState + org settings in parallel).
       // Never blocks the layout: on any failure the button is simply hidden.
       membershipP
         .then((m) => (userId && m && m.status === 'active' ? loadFocusConfig(tenant.id, userId, m.role) : null))
@@ -103,9 +102,12 @@ async function loadFocusConfig(
   role: Parameters<typeof canSeeTeam>[0],
 ): Promise<FocusConfig> {
   const actor = { tenantId, userId, role };
-  const initialCount = await countOpenDeals(actor);
-  const autoOpen = await shouldAutoOpen(actor);
-  const settings = await runWithTenantContext({ tenantId, userId }, () => getOrgSettings(tenantId));
+  // One throttled refresh check + one query (count, panel state, tz), in
+  // parallel with the settings read for currency / timezone.
+  const [{ count: initialCount, autoOpen }, settings] = await Promise.all([
+    headerState(actor),
+    runWithTenantContext({ tenantId, userId }, () => getOrgSettings(tenantId)),
+  ]);
   return {
     initialCount,
     autoOpen,

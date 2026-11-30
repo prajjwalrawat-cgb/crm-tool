@@ -100,8 +100,9 @@ export async function SalesHome({
     readRevenueTrendView({ tenantId, userId }),
     readStageConversionView({ tenantId, userId }),
     readStageDonutView({ tenantId, userId }),
-    // Today's Focus card; never blocks the home if focus is unavailable.
-    listToday({ tenantId, userId, role }, 'mine').catch(() => null),
+    // Today's Focus card: stored rows only (the layout's headerState already
+    // ran the refresh check); never blocks the home if focus is unavailable.
+    listToday({ tenantId, userId, role }, 'mine', { skipRefresh: true }).catch(() => null),
   ]);
 
   const money = (m: number) =>
