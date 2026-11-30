@@ -36,7 +36,7 @@ export function rollupSubject(n: number): string {
 
 const FOOTER_TEXT = (ctx: EmailCtx) => `Open Today's Focus: ${base(ctx)}/dashboard\nManage emails: Settings → Digests`;
 const footerHtml = (ctx: EmailCtx) =>
-  `<p style="margin:24px 0 0;font-size:12px;color:#64748b"><a href="${esc(base(ctx))}/dashboard">Open Today's Focus</a> · Manage emails: Settings → Digests</p>`;
+  `<p style="margin:24px 0 0;font-size:12px;color:#64748b"><a href="${esc(base(ctx))}/dashboard">Open Today's Focus</a> · <a href="${esc(base(ctx))}/dashboard/settings/digests">Manage emails: Settings → Digests</a></p>`;
 const wrap = (inner: string) =>
   `<div style="font-family:system-ui,-apple-system,Segoe UI,sans-serif;max-width:640px;margin:0 auto;color:#0f172a">${inner}</div>`;
 

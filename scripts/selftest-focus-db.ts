@@ -797,6 +797,64 @@ async function main() {
       const kBefore = sent.length;
       const ek = await daily.sendFocusEmails(K, { now: () => NOWH, send });
       check('digestEnabled false skips emails', sent.length === kBefore && ek.reps === 0, ek);
+
+      // ---- fix round 1: channels, manager scope, per-tenant email failure isolation
+      const L = await mk('nochan');
+      const M = await mk('mgrown');
+      const N = await mk('mgscope');
+      extraTenants.push(L, M, N);
+      const nu = { l1: uid('nl1'), m1: uid('nm1'), mg: uid('nmg'), a: uid('na'), b: uid('nb'), adm: uid('nadm') };
+      await db.insert(s.users).values([
+        { id: nu.l1, email: `${nu.l1}@example.test`, firstName: 'Lone', lastName: 'Zz' },
+        { id: nu.m1, email: `${nu.m1}@example.test`, firstName: 'Solo', lastName: 'Zz' },
+        { id: nu.mg, email: `${nu.mg}@example.test`, firstName: 'Boss', lastName: 'Zz' },
+        { id: nu.a, email: `${nu.a}@example.test`, firstName: 'Rrone', lastName: 'Zz' },
+        { id: nu.b, email: `${nu.b}@example.test`, firstName: 'Rrtwo', lastName: 'Zz' },
+        { id: nu.adm, email: `${nu.adm}@example.test`, firstName: 'Chief', lastName: 'Zz' },
+      ]);
+      await db.insert(s.memberships).values([
+        { tenantId: L, userId: nu.l1, role: 'member' as const },
+        { tenantId: M, userId: nu.m1, role: 'manager' as const },
+        { tenantId: N, userId: nu.mg, role: 'manager' as const },
+        { tenantId: N, userId: nu.a, role: 'member' as const, reportsToUserId: nu.mg },
+        { tenantId: N, userId: nu.b, role: 'member' as const },
+        { tenantId: N, userId: nu.adm, role: 'admin' as const },
+      ]);
+      await deal2(L, 'l1a', nu.l1);
+      await deal2(M, 'm1a', nu.m1);
+      await deal2(N, 'na1', nu.a);
+      await deal2(N, 'nb1', nu.b);
+      await deal2(N, 'nb2', nu.b);
+      await inT(L, (tx) => saveFocusSettings(tx, L, { channels: ['in_app'] }));
+      for (const t of [L, M, N]) await daily.runFocusDaily(t, { now: () => NOWH });
+
+      sent.length = 0;
+      const el = await daily.sendFocusEmails(L, { now: () => NOWH, send });
+      check('channels without email skips emails', sent.length === 0 && el.reps === 0, el);
+
+      sent.length = 0;
+      const em = await daily.sendFocusEmails(M, { now: () => NOWH, send });
+      check('manager with only own rows: own email, no rollup', em.reps === 1 && em.managers === 0 && !sent.some((x) => x.subject.startsWith('Team focus')), sent.map((x) => x.subject));
+
+      sent.length = 0;
+      await daily.sendFocusEmails(N, { now: () => NOWH, send });
+      const mgMail = sent.find((x) => x.to.startsWith(nu.mg) && x.subject.startsWith('Team focus'));
+      check('manager rollup shows only their reports', !!mgMail && mgMail.subject === 'Team focus: 1 rep with deals needing attention' && !!mgMail.html?.includes('Rrone') && !mgMail.html?.includes('Rrtwo'), mgMail?.subject);
+      const admMail = sent.find((x) => x.to.startsWith(nu.adm) && x.subject.startsWith('Team focus'));
+      check('admin rollup covers the whole tenant', admMail?.subject === 'Team focus: 2 reps with deals needing attention', admMail?.subject);
+
+      // a throwing tenant must not stop the next one
+      const calls: string[] = [];
+      const res = await daily.emailTenants(
+        [L, H, N],
+        (_id, fn) => fn(),
+        async (id) => {
+          calls.push(id);
+          if (id === H) throw new Error('boom');
+          return { reps: 0, managers: 0, skipped: 0 };
+        },
+      );
+      check('email failure for one tenant does not stop the next', JSON.stringify(calls) === JSON.stringify([L, H, N]) && res.failed.length === 1 && res.failed[0] === H && Object.keys(res.emailed).length === 2, res);
     }
   } finally {
     await db.execute(sql`DELETE FROM tenants WHERE id IN (${A}, ${B})`);

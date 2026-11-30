@@ -1,6 +1,6 @@
 import { cron } from 'inngest';
 
-import { dueTenants, runFocusDaily, sendFocusEmails } from '@/lib/focus/daily';
+import { dueTenants, emailTenants, runFocusDaily } from '@/lib/focus/daily';
 
 import { inngest } from '../client';
 import { eachTenant } from './each-tenant';
@@ -24,11 +24,8 @@ export const focusDaily = inngest.createFunction(
       const tenantIds = await dueTenants(new Date());
       return eachTenant(tenantIds, 'focus-daily', (tenantId) => runFocusDaily(tenantId));
     });
-    const emailed: Record<string, unknown> = {};
-    for (const [tenantId, r] of Object.entries(gen.ok)) {
-      if (!r.ran) continue;
-      emailed[tenantId] = await step.run('email-' + tenantId, () => sendFocusEmails(tenantId));
-    }
-    return { failed: gen.failed, emailed };
+    const generatedIds = Object.entries(gen.ok).filter(([, r]) => r.ran).map(([id]) => id);
+    const mail = await emailTenants(generatedIds, (tenantId, fn) => step.run('email-' + tenantId, fn));
+    return { failed: gen.failed, emailed: mail.emailed, emailFailed: mail.failed };
   },
 );

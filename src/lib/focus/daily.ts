@@ -183,3 +183,27 @@ export async function sendFocusEmails(tenantId: string, deps: FocusDailyDeps = {
     return out;
   });
 }
+
+export type EmailTenantsResult = { emailed: Record<string, EmailRunResult>; failed: string[] };
+
+/**
+ * Email each tenant in its own step. One tenant's failure is reported and does not stop the
+ * rest: they already hold today's focus_generate claim, so skipping them would lose their day.
+ */
+export async function emailTenants(
+  tenantIds: readonly string[],
+  runStep: (tenantId: string, fn: () => Promise<EmailRunResult>) => Promise<EmailRunResult>,
+  sender: (tenantId: string) => Promise<EmailRunResult> = (id) => sendFocusEmails(id),
+): Promise<EmailTenantsResult> {
+  const emailed: Record<string, EmailRunResult> = {};
+  const failed: string[] = [];
+  for (const tenantId of tenantIds) {
+    try {
+      emailed[tenantId] = await runStep(tenantId, () => sender(tenantId));
+    } catch (err) {
+      failed.push(tenantId);
+      captureError(err, { category: 'focus.email.tenant', severity: 'medium', fields: { tenantId } });
+    }
+  }
+  return { emailed, failed };
+}

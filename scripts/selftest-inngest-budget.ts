@@ -75,7 +75,7 @@ async function main() {
   eq('cron: field risk scan every 5 min', cronOf(field, 'field-risk-scan'), '*/5 * * * *');
   check('field risk scan: one step, no per-tenant steps', (field.match(/step\.run\(/g) ?? []).length === 1);
   eq('cron: focus daily every 30 min', cronOf(focus, 'focus-daily'), '*/30 * * * *');
-  check('focus daily: one generate step + per-tenant email step only', (focus.match(/step\.run\(/g) ?? []).length === 2 && /step\.run\('generate'/.test(focus) && /step\.run\('email-' \+ tenantId/.test(focus));
+  check('focus daily: one generate step + per-tenant email step only', (focus.match(/step\.run\(/g) ?? []).length === 2 && /step\.run\('generate'/.test(focus) && /step\.run\('email-' \+ tenantId, fn\)/.test(focus));
   check('focus daily: concurrency limit 1', /concurrency: \{ limit: 1 \}/.test(focus));
   eq('cron: gmail sync every 15 min', /cron\('([^']+)'\)/.exec(gmail)?.[1], '*/15 * * * *');
 
