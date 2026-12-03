@@ -8,11 +8,13 @@ import { domainHost, findCompanyMatches, storedCompanyDomainHost } from '@/lib/d
 import { tenantTransaction } from '@/lib/db-context';
 import { normalizePhone } from '@/lib/lead-capture/normalize';
 
+import { visibleProspects, type ProspectScope } from '../visibility';
 import type { DumpRow } from './csv-map';
 
 /**
  * Possible duplicates for Quick Dump preview rows. Informational only: the
- * person reviewing decides; nothing is blocked or merged here.
+ * person reviewing decides; nothing is blocked or merged here. Prospect hints
+ * come only from prospects in the reviewer's scope.
  *
  * Exact checks are batched: one query per hint kind for the whole import
  * (prospect name, company name, company domain, contact email, contact
@@ -31,7 +33,7 @@ const CONCURRENCY = 4;
 const uniq = (xs: Array<string | null>) => [...new Set(xs.filter((x): x is string => !!x))];
 const personName = (first: string | null, last: string | null) => [first, last].filter(Boolean).join(' ').trim();
 
-export async function computeDedupHints(tenantId: string, rows: DumpRow[]): Promise<DedupHint[]> {
+export async function computeDedupHints(tenantId: string, scope: ProspectScope, rows: DumpRow[]): Promise<DedupHint[]> {
   const names = rows.map((r) => normalizeCompanyName(r.companyName));
   const hosts = rows.map((r) => (r.domain ? domainHost(r.domain) : null));
   const emails = rows.map((r) => normalizeEmail(r.contactEmail) || null);
@@ -48,7 +50,7 @@ export async function computeDedupHints(tenantId: string, rows: DumpRow[]): Prom
       ? await tx
           .select({ name: prospects.companyName, key: prospects.normalizedName })
           .from(prospects)
-          .where(and(eq(prospects.tenantId, tenantId), isNull(prospects.deletedAt), inArray(prospects.normalizedName, wantedNames)))
+          .where(and(eq(prospects.tenantId, tenantId), isNull(prospects.deletedAt), inArray(prospects.normalizedName, wantedNames), visibleProspects(scope)))
       : [];
     const activeCompany = and(eq(companies.tenantId, tenantId), isNull(companies.deletedAt), isNull(companies.mergedIntoId));
     const companyRows = wantedCompanyNames.length

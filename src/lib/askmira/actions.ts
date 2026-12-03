@@ -55,6 +55,7 @@ import { DEAL_STAGE_LABELS, DEAL_STAGES, type DealStage } from '@/lib/deals/sche
 import { isRollbackReason, ROLLBACK_REASON_LABELS } from '@/lib/deals/stage-governance';
 import { isOfferingsEnabled, listOfferingOptions } from '@/lib/offerings/queries';
 import { MAX_NOTES, SIZE_BANDS } from '@/lib/prospects/rules';
+import { prospectScope, visibleProspects } from '@/lib/prospects/visibility';
 import { can } from '@/lib/rbac';
 
 import { clean, httpError, type Linked, type Person } from './core';
@@ -517,8 +518,8 @@ const PROSPECT_STAGE_LABELS: Record<ProspectStage, string> = {
  * adds one (createProspectAction): company, contact, industry, place, size,
  * product fit, source and notes. It becomes a lead only when someone promotes
  * it there, with the board's own duplicate checks. A company already on the
- * board and not yet promoted is refused, so the same message sent twice never
- * adds it twice. A follow-up date adds a task on the person's own list (tasks
+ * board where this person can see it, and not yet promoted, is refused, so the
+ * same message sent twice never adds it twice. A follow-up date adds a task on the person's own list (tasks
  * can't hang off a prospect); a refused task comes back as `task_error` and
  * the prospect stays.
  */
@@ -564,6 +565,7 @@ async function saveProspect({ me, params }: ActArgs) {
             eq(prospects.normalizedName, norm),
             isNull(prospects.deletedAt),
             isNull(prospects.promotedDealId),
+            visibleProspects(prospectScope(me)),
           ),
         )
         .limit(1),

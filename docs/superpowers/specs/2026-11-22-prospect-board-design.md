@@ -220,8 +220,11 @@ release. The auto-park job reads only this column.
   skip locked cards with a per-card reason.
 
 ### Visibility (my call)
-- The board is tenant-wide: every role sees every prospect (it is a shared
-  scratch space). Viewers read-only.
+- **Changed 2026-11-30 (user decision):** the board is no longer tenant-wide.
+  Reps see only prospects they added or hold a live claim on; managers,
+  owner and admin see all (managers as with deals). Unclaimed prospects get
+  no exception. This replaces "anyone can view" under Claims. Viewers follow the
+  rep rule, read-only. See `src/lib/prospects/visibility.ts`.
 - A prospect's "owner" for scoping = `COALESCE(claimed_by, created_by)`.
   The suggestions queue's scope expression gains a prospect branch using it,
   so a rep reviews suggestions on prospects they claimed/created and managers

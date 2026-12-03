@@ -9,6 +9,7 @@ import { captureError } from '@/lib/observability';
 import { can } from '@/lib/rbac';
 
 import {
+  canSeeProspect,
   editBlock,
   normalizeProspectInput,
   prospectInputSchema,
@@ -17,6 +18,7 @@ import {
   type ProspectInput,
   type ProspectRowValues,
 } from './rules';
+import { prospectScope } from './visibility';
 
 export type MutationResult =
   | { ok: true }
@@ -152,7 +154,7 @@ export async function updateProspect(
       .where(and(eq(prospects.tenantId, tenantId), eq(prospects.id, id)))
       .limit(1)
       .for('update');
-    if (!cur) return fail('not_found');
+    if (!cur || !canSeeProspect(cur, prospectScope(actor).onlyUserId)) return fail('not_found');
     const block = editBlock(cur, actor);
     if (block) return fail(block);
 
@@ -204,7 +206,7 @@ export async function moveProspectStage(
       .where(and(eq(prospects.tenantId, tenantId), eq(prospects.id, id)))
       .limit(1)
       .for('update');
-    if (!cur) return fail('not_found');
+    if (!cur || !canSeeProspect(cur, prospectScope(actor).onlyUserId)) return fail('not_found');
     const block = stageMoveBlock(cur, to, actor);
     if (block === 'same_stage') return { ok: true } as MutationResult;
     if (block) return fail(block);

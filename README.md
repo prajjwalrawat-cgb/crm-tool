@@ -40,6 +40,21 @@ The Prospect Board is a staging area for companies that are not leads yet. A pro
 
 Settings can be changed by owner and admin only.
 
+### Who sees which prospects
+
+A prospect belongs to the person who added it and to the holder of its live claim. Being unclaimed does not make it visible to anyone else.
+
+| Role | Sees |
+| --- | --- |
+| member, viewer | their own (viewers are read-only) |
+| manager, owner, admin | all |
+
+- The rule is in `src/lib/prospects/visibility.ts` (SQL) and `canSeeProspect` in `rules.ts` (one row). It covers the board, direct links and every action, and duplicate warnings. A hidden prospect answers "Prospect not found."
+- Releasing, reassigning or promoting over another person's live claim still follows the manager's reporting line.
+- Prospects added through Ask Mira belong to the person who asked.
+- Duplicate warnings ignore hidden prospects, so two reps can each add the same company.
+- An @mention in a prospect comment notifies only people who can see the prospect (`prospectViewers`). The comment still shows the name.
+
 ### Promote rules
 
 - A strong match blocks the promote: same company name, domain, email, phone, or an open lead for the company.
