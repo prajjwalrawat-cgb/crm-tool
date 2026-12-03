@@ -159,6 +159,20 @@ export function isClaimActive(
   return !(p.claimExpiresAt != null && new Date(p.claimExpiresAt).getTime() <= now.getTime());
 }
 
+/**
+ * Is the prospect visible to someone restricted to `onlyUserId`'s prospects
+ * (null = no restriction)? It is when they created it or hold its live claim.
+ * SQL twin: visibleProspects.
+ */
+export function canSeeProspect(
+  p: { createdBy: string | null; claimedBy: string | null; claimExpiresAt: Date | null },
+  onlyUserId: string | null,
+  now: Date = new Date(),
+): boolean {
+  if (onlyUserId === null || p.createdBy === onlyUserId) return true;
+  return p.claimedBy === onlyUserId && isClaimActive(p, now);
+}
+
 /** Claiming your own active claim is allowed (it extends the lock). */
 export function claimBlock(
   p: GuardRow,
@@ -186,7 +200,7 @@ export function releaseBlock(
   return null;
 }
 
-/** A claim never locks fields: anyone who can manage prospects may edit. */
+/** A claim never locks fields: anyone who can see the prospect and manage prospects may edit. */
 export function editBlock(
   p: Pick<Prospect, 'promotedDealId' | 'deletedAt'>,
   actor: Actor,

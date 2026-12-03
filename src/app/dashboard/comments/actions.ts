@@ -16,6 +16,7 @@ import {
   tenantTransaction,
 } from '@/lib/db-context';
 import { PROSPECT_TOUCH_MESSAGE, touchProspectActivity } from '@/lib/prospects/activity';
+import { prospectScope, prospectViewers } from '@/lib/prospects/visibility';
 import { recordNotificationsSafe } from '@/lib/notifications/recorder';
 import { publishRealtimeEvent } from '@/lib/realtime/publisher';
 
@@ -81,13 +82,17 @@ export async function createCommentAction(input: {
   return await runWithTenantContext(
     { tenantId: tenant.id, userId: membership.userId },
     async () => {
-      const mentions = extractMentionUserIds(parsed.data.body);
-
+      const scope = prospectScope(membership);
       const inserted = await tenantTransaction(async (tx) => {
+        const mentions = extractMentionUserIds(parsed.data.body);
+        // Who is notified. The comment keeps every mention, so names still render.
+        let notify = mentions;
         // A comment is prospect activity; promoted/deleted prospects are read-only.
         if (parsed.data.entityType === 'prospect') {
-          const touched = await touchProspectActivity(tx, tenant.id, parsed.data.entityId);
+          const touched = await touchProspectActivity(tx, tenant.id, parsed.data.entityId, scope);
           if (touched !== 'ok') return { error: PROSPECT_TOUCH_MESSAGE[touched] } as const;
+          // Only people who can see the prospect hear about a mention (reps see only their own).
+          notify = await prospectViewers(tx, tenant.id, parsed.data.entityId, mentions);
         }
         // Normalize threading: replies-to-replies collapse to the
         // top-level ancestor. Keeps the UI's depth==1 promise even
@@ -170,14 +175,14 @@ export async function createCommentAction(input: {
           },
         });
 
-        return { row, mentions, preview };
+        return { row, notify, preview };
       });
 
       if ('error' in inserted) return { ok: false, message: inserted.error as string };
 
       // Post-commit, best-effort mention fan-out. Mention failures must
       // never roll back the comment itself.
-      if (inserted.mentions.length > 0) {
+      if (inserted.notify.length > 0) {
         await recordNotificationsSafe(
           {
             tenantId: tenant.id,
@@ -189,7 +194,7 @@ export async function createCommentAction(input: {
             entityId: parsed.data.entityId,
             metadata: { commentId: inserted.row.id },
           },
-          inserted.mentions,
+          inserted.notify,
         );
       }
 
@@ -238,9 +243,10 @@ export async function updateCommentAction(input: {
       if (!entityGate.ok) return { ok: false, message: entityGate.message };
 
       const mentions = extractMentionUserIds(parsed.data.body);
+      const scope = prospectScope(membership);
       const updated = await tenantTransaction(async (tx) => {
         if (c.entityType === 'prospect') {
-          const touched = await touchProspectActivity(tx, tenant.id, c.entityId);
+          const touched = await touchProspectActivity(tx, tenant.id, c.entityId, scope);
           if (touched !== 'ok') return { error: PROSPECT_TOUCH_MESSAGE[touched] };
         }
         const [row] = await tx
@@ -300,9 +306,10 @@ export async function deleteCommentAction(
       const entityGate = await checkPermission(PERMISSION_FOR[c.entityType as EntityType]);
       if (!entityGate.ok) return { ok: false, message: entityGate.message };
 
+      const scope = prospectScope(membership);
       const blocked = await tenantTransaction(async (tx) => {
         if (c.entityType === 'prospect') {
-          const touched = await touchProspectActivity(tx, tenant.id, c.entityId);
+          const touched = await touchProspectActivity(tx, tenant.id, c.entityId, scope);
           if (touched !== 'ok') return PROSPECT_TOUCH_MESSAGE[touched];
         }
         await tx

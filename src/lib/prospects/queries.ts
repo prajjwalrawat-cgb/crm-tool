@@ -13,16 +13,18 @@ import {
 import { tenantTransaction } from '@/lib/db-context';
 
 import type { ProspectCard, ProspectFilters } from './rules';
+import { visibleProspects, type ProspectScope } from './visibility';
 
 export const BOARD_LIMIT = 1000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const escapeLike = (s: string) => s.replace(/[\\%_]/g, (c) => `\\${c}`);
 
-/** Board cards for a tenant. Callers run inside runWithTenantContext. */
+/** Board cards inside the viewer's scope. Callers run inside runWithTenantContext. */
 export async function listProspectsForBoard(
   tenantId: string,
   viewerId: string,
+  scope: ProspectScope,
   f: ProspectFilters,
   limit: number = BOARD_LIMIT,
 ): Promise<{ cards: ProspectCard[]; truncated: boolean }> {
@@ -38,7 +40,11 @@ export async function listProspectsForBoard(
       .groupBy(prospectVotes.prospectId)
       .as('v');
 
-    const conds: (SQL | undefined)[] = [eq(prospects.tenantId, tenantId), isNull(prospects.deletedAt)];
+    const conds: (SQL | undefined)[] = [
+      eq(prospects.tenantId, tenantId),
+      isNull(prospects.deletedAt),
+      visibleProspects(scope),
+    ];
     // An expired claim counts as no claim: it is "unclaimed", and no longer "mine" through the claim.
     const now = sql`now()`;
     if (f.mine) {
@@ -99,13 +105,14 @@ export async function listProspectsForBoard(
   });
 }
 
-export async function getProspect(tenantId: string, id: string): Promise<Prospect | null> {
+/** One prospect; null when missing, deleted or outside the scope. */
+export async function getProspect(tenantId: string, scope: ProspectScope, id: string): Promise<Prospect | null> {
   if (!UUID_RE.test(id)) return null;
   return tenantTransaction(async (tx) => {
     const [row] = await tx
       .select()
       .from(prospects)
-      .where(and(eq(prospects.tenantId, tenantId), eq(prospects.id, id), isNull(prospects.deletedAt)))
+      .where(and(eq(prospects.tenantId, tenantId), eq(prospects.id, id), isNull(prospects.deletedAt), visibleProspects(scope)))
       .limit(1);
     return row ?? null;
   });
@@ -154,12 +161,12 @@ export async function listMyVotes(
   });
 }
 
-export async function listSourceTags(tenantId: string): Promise<string[]> {
+export async function listSourceTags(tenantId: string, scope: ProspectScope): Promise<string[]> {
   return tenantTransaction(async (tx) => {
     const rows = await tx
       .selectDistinct({ sourceTag: prospects.sourceTag })
       .from(prospects)
-      .where(and(eq(prospects.tenantId, tenantId), isNull(prospects.deletedAt)))
+      .where(and(eq(prospects.tenantId, tenantId), isNull(prospects.deletedAt), visibleProspects(scope)))
       .orderBy(prospects.sourceTag);
     return rows.map((r) => r.sourceTag);
   });

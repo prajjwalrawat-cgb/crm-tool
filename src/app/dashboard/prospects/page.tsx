@@ -14,6 +14,7 @@ import {
 } from '@/lib/prospects/queries';
 import { parseProspectFilters, sourceChoices } from '@/lib/prospects/rules';
 import { getProspectSettings } from '@/lib/prospects/settings';
+import { prospectScope } from '@/lib/prospects/visibility';
 import { scopeUsers } from '@/lib/reports/manager/scope';
 import { listTeammates } from '@/lib/teammates/queries';
 
@@ -37,27 +38,29 @@ export default async function ProspectsPage({ searchParams }: { searchParams: Se
     const sp = await searchParams;
     const filters = parseProspectFilters(sp);
     const p = Array.isArray(sp.p) ? sp.p[0] : sp.p;
+    // Reps see only their own prospects; managers, admins and owners see all of them.
+    const visible = prospectScope({ userId, role: membership.role });
     // Product fit follows the workspace "Offerings" switch, like deals do.
     const offeringsOn = await isOfferingsEnabled(tenant.id);
     if (!offeringsOn && filters.groupBy === 'product_fit') delete filters.groupBy;
-    const [{ cards: rawCards, truncated }, usedSources, { sources }, teammates, offerings, openProspect, openHistory] = await Promise.all([
-      listProspectsForBoard(tenant.id, userId, filters),
-      listSourceTags(tenant.id),
+    const [{ cards: rawCards, truncated }, usedSources, { sources }, teammates, offerings, openProspect] = await Promise.all([
+      listProspectsForBoard(tenant.id, userId, visible, filters),
+      listSourceTags(tenant.id, visible),
       getProspectSettings(tenant.id),
       listTeammates(tenant.id, tenant.name),
       offeringsOn ? listOfferingOptions(tenant.id, { activeOnly: true }) : Promise.resolve([]),
-      p ? getProspect(tenant.id, p) : Promise.resolve(null),
-      p ? listProspectStageHistory(tenant.id, p) : Promise.resolve([]),
+      p ? getProspect(tenant.id, visible, p) : Promise.resolve(null),
     ]);
 
     const cards = offeringsOn ? rawCards : rawCards.map((c) => ({ ...c, productFitOfferingId: null, productFitName: null }));
     // The workspace's sources first, then any older ones still on prospects so they stay filterable.
     const sourceTags = sourceChoices(sources, usedSources);
 
-    // Only after the prospect is known to exist (getProspect UUID-guards `p`).
+    // Only after the prospect is known to exist and be visible (getProspect UUID-guards `p`).
     const scopeP = openProspect ? scopeUsers({ tenantId: tenant.id, userId, role: membership.role }) : null;
-    const [openComments, myVotes, voteCounts, scope, openSuggestions] = openProspect && scopeP
+    const [openHistory, openComments, myVotes, voteCounts, scope, openSuggestions] = openProspect && scopeP
       ? await Promise.all([
+          listProspectStageHistory(tenant.id, openProspect.id),
           listCommentsForEntity(tenant.id, 'prospect', openProspect.id, { limit: 200 }),
           listMyVotes(tenant.id, userId, openProspect.id),
           getVoteCounts(tenant.id, openProspect.id),
@@ -67,7 +70,7 @@ export default async function ProspectsPage({ searchParams }: { searchParams: Se
             listSuggestions({ scope: { tenantId: tenant.id, userIds: sc.userIds }, entity: { type: 'prospect', ids: [openProspect.id] }, limit: 50 }),
           ),
         ])
-      : [[], { knowSomeone: false, priority: false }, { knowSomeone: 0, priority: 0 }, null, []];
+      : [[], [], { knowSomeone: false, priority: false }, { knowSomeone: 0, priority: 0 }, null, []];
 
     // Same rule as promoteProspect: only a manager's team scope can exclude the holder.
     const holderInScope =

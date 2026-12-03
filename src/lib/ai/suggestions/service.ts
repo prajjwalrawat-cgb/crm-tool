@@ -439,10 +439,12 @@ export async function suggestionScope(tenantId: string, viewer: Viewer, opts: { 
 }
 
 /**
- * The record's owner: deal / contact owner, or for a prospect its claimer,
- * else its creator. Every scope query joins the same three tables (FROM_JOINS).
+ * The record's owner: deal / contact owner, or for a prospect the holder of its
+ * live claim, else its creator (so never someone who can't see the prospect).
+ * Every scope query joins the same three tables (FROM_JOINS).
  */
-const ownerExpr = sql`COALESCE(d.owner_id, c.owner_id, p.claimed_by, p.created_by)`;
+const ownerExpr = sql`COALESCE(d.owner_id, c.owner_id,
+  CASE WHEN p.claim_expires_at IS NULL OR p.claim_expires_at > now() THEN p.claimed_by END, p.created_by)`;
 const entityNameExpr = sql`COALESCE(d.name, NULLIF(TRIM(CONCAT_WS(' ', c.first_name, c.last_name)), ''), p.company_name)`;
 const FROM_JOINS = sql`
       FROM ai_suggestions s

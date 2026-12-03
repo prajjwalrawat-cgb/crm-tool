@@ -96,6 +96,11 @@ async function main() {
     const member = { userId: memberU, role: 'member' as const };
     const other = { userId: otherU, role: 'member' as const };
     const mgr = { userId: mgrU, role: 'manager' as const };
+    const ALL = { onlyUserId: null };
+    const dumpHint = (companyName: string) => ({
+      companyName, contactName: null, contactDesignation: null, contactEmail: null, contactPhone: null, domain: null,
+      industry: null, sizeBand: null, city: null, state: null, clusterTags: [], notes: null, confidence: 1, note: null,
+    });
     const asA = <T,>(fn: () => Promise<T>) => runWithTenantContext({ tenantId: A, userId: memberU }, fn);
     const asB = <T,>(fn: () => Promise<T>) => runWithTenantContext({ tenantId: B, userId: 'usr_b' }, fn);
     const mk = async (name: string, extra: Record<string, unknown> = {}) => {
@@ -168,7 +173,7 @@ async function main() {
     const c13 = await mk('Bulk Bad 2');
     const bb = await asA(() => m.bulkMoveStage(A, member, [c12, 'abc', c13], 'researching'));
     check('bulk: malformed id among valid', bb.moved.length === 2 && bb.skipped.length === 1 && bb.skipped[0]!.id === 'abc' && bb.skipped[0]!.reason === 'not_found', bb);
-    check('get: malformed id is null', (await asA(() => q.getProspect(A, 'abc'))) === null);
+    check('get: malformed id is null', (await asA(() => q.getProspect(A, ALL, 'abc'))) === null);
 
     const upd = await asA(() => m.updateProspect(A, member, c1, { industry: 'Steel' }));
     check('update: ok and merges', upd.ok && (await stageOf(c1)).industry === 'Steel' && (await stageOf(c1)).companyName === 'Create Co');
@@ -185,7 +190,7 @@ async function main() {
     const uFor = await asA(() => m.updateProspect(A, member, c1, { productFitOfferingId: offB!.id }));
     const uOwn = await asA(() => m.updateProspect(A, member, c1, { productFitOfferingId: offA!.id }));
     check('offering: update rejects other tenant\'s, accepts own', !uFor.ok && uFor.error === 'invalid' && uFor.message === 'Unknown product.' && uOwn.ok && (await stageOf(c1)).productFitOfferingId === offA!.id, { uFor, uOwn });
-    const gone = await asA(() => q.getProspect(A, c8));
+    const gone = await asA(() => q.getProspect(A, ALL, c8));
     check('get: deleted is null', gone === null);
 
     // list filters
@@ -194,7 +199,7 @@ async function main() {
     const lo = await mk('Filter Other', { sourceTag: 'src-y', claimedBy: otherU, createdBy: otherU, stage: 'qualified' });
     const deal2 = await inA(async (tx) => (await tx.insert(s.deals).values({ tenantId: A, name: 'Second' }).returning())[0]!.id);
     const lp = await mk('Filter Promoted', { sourceTag: 'src-x', promotedDealId: deal2 });
-    const ids = async (f: Record<string, unknown>) => (await asA(() => q.listProspectsForBoard(A, memberU, f as never))).cards.map((c) => c.id);
+    const ids = async (f: Record<string, unknown>) => (await asA(() => q.listProspectsForBoard(A, memberU, ALL, f as never))).cards.map((c) => c.id);
     const mine = await ids({ mine: true });
     check('list: mine', mine.includes(lf) && mine.includes(lu) && !mine.includes(lo), mine.length);
     const uncl = await ids({ unclaimed: true });
@@ -218,7 +223,7 @@ async function main() {
     check('list: hides promoted and deleted by default', !all.includes(lp) && !all.includes(c6) && !all.includes(c8));
     check('list: showPromoted', (await ids({ showPromoted: true })).includes(lp));
     check('list: q', (await ids({ q: 'filter unclaim' })).join() === lu);
-    check('list: source tags', (await asA(() => q.listSourceTags(A))).includes('src-y'));
+    check('list: source tags', (await asA(() => q.listSourceTags(A, ALL))).includes('src-y'));
 
     const vp = await mk('Voted Co');
     await inA((tx) =>
@@ -228,13 +233,13 @@ async function main() {
         { tenantId: A, prospectId: vp, userId: 'v1', kind: 'know_someone' },
       ]),
     );
-    const card = (await asA(() => q.listProspectsForBoard(A, memberU, {}))).cards.find((c) => c.id === vp);
+    const card = (await asA(() => q.listProspectsForBoard(A, memberU, ALL, {}))).cards.find((c) => c.id === vp);
     check('list: vote counts', card?.votesPriority === 2 && card?.votesKnowSomeone === 1, card);
 
     for (const n of ['Trunc 1', 'Trunc 2', 'Trunc 3', 'Trunc 4']) await mk(n, { sourceTag: 'src-trunc' });
-    const tr = await asA(() => q.listProspectsForBoard(A, memberU, { source: 'src-trunc' } as never, 3));
+    const tr = await asA(() => q.listProspectsForBoard(A, memberU, ALL, { source: 'src-trunc' } as never, 3));
     check('list: truncated flag', tr.truncated === true && tr.cards.length === 3, { truncated: tr.truncated, n: tr.cards.length });
-    const tr2 = await asA(() => q.listProspectsForBoard(A, memberU, { source: 'src-trunc' } as never, 4));
+    const tr2 = await asA(() => q.listProspectsForBoard(A, memberU, ALL, { source: 'src-trunc' } as never, 4));
     check('list: not truncated at exact limit', tr2.truncated === false && tr2.cards.length === 4, { truncated: tr2.truncated, n: tr2.cards.length });
 
     /* ---------------- claims (Stage 2 Task 2) ---------------- */
@@ -278,12 +283,12 @@ async function main() {
     const k3 = await mk('Claim Race');
     const [ra, rb] = await Promise.all([
       asU(memberU, () => cl.claimProspect(A, member, k3)),
-      asU(otherU, () => cl.claimProspect(A, other, k3)),
+      asU(mgrU, () => cl.claimProspect(A, mgr, k3)), // managers see every prospect
     ]);
     const k3row = await row(k3);
     const winners = [ra, rb].filter((r) => r.ok).length;
     const losers = [ra, rb].filter((r) => !r.ok && r.error === 'claimed_by_other').length;
-    const winnerU = ra.ok ? memberU : otherU;
+    const winnerU = ra.ok ? memberU : mgrU;
     check('claim: concurrent', winners === 1 && losers === 1 && k3row.claimedBy === winnerU, { ra, rb, by: k3row.claimedBy });
 
     const deal3 = await inA(async (tx) => (await tx.insert(s.deals).values({ tenantId: A, name: 'Third' }).returning())[0]!.id);
@@ -399,7 +404,7 @@ async function main() {
     const vt = await import('../src/lib/prospects/votes');
     const act = await import('../src/lib/prospects/activity');
     const viewer = { userId: viewerU, role: 'viewer' as const };
-    const v1 = await mk('Vote Co');
+    const v1 = await mk('Vote Co', held(otherU)); // visible to its creator and its claimer
     const va = await asU(memberU, () => vt.toggleVote(A, member, v1, 'priority'));
     const vb = await asU(memberU, () => vt.toggleVote(A, member, v1, 'priority'));
     check('vote: toggle on/off', va.ok && va.voted && va.priority === 1 && vb.ok && !vb.voted && vb.priority === 0, { va, vb });
@@ -411,23 +416,23 @@ async function main() {
     const vpro = await mk('Vote Promoted', { promotedDealId: vDeal });
     const vpr = await asU(memberU, () => vt.toggleVote(A, member, vpro, 'priority'));
     check('vote: promoted blocked', !vpr.ok && vpr.error === 'promoted', vpr);
-    const vv = await asU(viewerU, () => vt.toggleVote(A, viewer, v1, 'priority'));
+    const vv = await asU(viewerU, async () => vt.toggleVote(A, viewer, await mk('Vote Viewer', { createdBy: viewerU }), 'priority'));
     check('vote: viewer denied', !vv.ok && vv.error === 'no_permission', vv);
     const vx = await asB(() => vt.toggleVote(B, { userId: 'usr_b', role: 'member' }, v1, 'priority'));
     check('vote: cross-tenant -> not_found', !vx.ok && vx.error === 'not_found', vx);
-    const tp = await inA((tx) => act.touchProspectActivity(tx, A, vpro));
+    const tp = await inA((tx) => act.touchProspectActivity(tx, A, vpro, ALL));
     const tdId = await mk('Touch Deleted', { deletedAt: new Date() });
-    const td = await inA((tx) => act.touchProspectActivity(tx, A, tdId));
-    const tn = await inA((tx) => act.touchProspectActivity(tx, A, '00000000-0000-0000-0000-000000000000'));
+    const td = await inA((tx) => act.touchProspectActivity(tx, A, tdId, ALL));
+    const tn = await inA((tx) => act.touchProspectActivity(tx, A, '00000000-0000-0000-0000-000000000000', ALL));
     check('touch: read_only for promoted/deleted, not_found for missing', tp === 'read_only' && td === 'read_only' && tn === 'not_found', { tp, td, tn });
     const tv = await mk('Touch Co', { lastActivityAt: new Date(Date.now() - 10 * DAY) });
     const lastBefore = (await row(tv)).lastActivityAt!.getTime();
-    const trr = await inA((tx) => act.touchProspectActivity(tx, A, tv));
+    const trr = await inA((tx) => act.touchProspectActivity(tx, A, tv, ALL));
     check('touch: bumps last_activity_at', trr === 'ok' && (await row(tv)).lastActivityAt!.getTime() > lastBefore + DAY, trr);
     // Mirrors updateCommentAction/deleteCommentAction: touch first, write only when 'ok', same transaction.
     const editComment = (pid: string, cid: string, body: string) =>
       inA(async (tx) => {
-        const r = await act.touchProspectActivity(tx, A, pid);
+        const r = await act.touchProspectActivity(tx, A, pid, ALL);
         if (r === 'ok') await tx.update(s.comments).set({ body }).where(eq(s.comments.id, cid));
         return r;
       });
@@ -443,6 +448,94 @@ async function main() {
     const ea = await editComment(actv, cmtA, 'changed');
     const cBody2 = (await inA((tx) => tx.select().from(s.comments).where(eq(s.comments.id, cmtA))))[0]!.body;
     check('touch: edit on active prospect bumps last_activity_at', ea === 'ok' && cBody2 === 'changed' && (await row(actv)).lastActivityAt!.getTime() > lastBefore2 + DAY, { ea, cBody2 });
+
+    /* ---------------- visibility: reps own, manager/owner/admin all ---------------- */
+    {
+      const vis = await import('../src/lib/prospects/visibility');
+      const { promoteProspect } = await import('../src/lib/prospects/promote/promote');
+      const { computeDedupHints: hintsFor } = await import('../src/lib/prospects/import/dedup-hints');
+      // mgr's team is {mgr, other}, but a manager sees every team's prospects. Ask Mira creates through createProspect as the person asking.
+      const vMine = await mk('Vis Member Unclaimed', { sourceTag: 'vis-member' });
+      const vOther = await mk('Vis Other Unclaimed', { sourceTag: 'vis-other', createdBy: otherU });
+      const vClaimed = await mk('Vis Claimed By Member', { ...held(memberU), createdBy: otherU });
+      const vExpired = await mk('Vis Expired Member', { ...held(memberU), claimExpiresAt: new Date(Date.now() - 60_000), createdBy: otherU });
+      const vNobody = await mk('Vis Nobody', { createdBy: null });
+      const all5 = [vMine, vOther, vClaimed, vExpired, vNobody];
+      const seen = async (actor: { userId: string; role: 'member' | 'manager' | 'owner' | 'admin' | 'viewer' }) =>
+        asU(actor.userId, async () => {
+          const scope = vis.prospectScope(actor);
+          const board = new Set((await q.listProspectsForBoard(A, actor.userId, scope, { q: 'Vis ' })).cards.map((c) => c.id));
+          const direct = await Promise.all(all5.map((id) => q.getProspect(A, scope, id)));
+          // Board, direct link and the row-level check must agree.
+          const rows = await Promise.all(all5.map(row));
+          const agree = all5.every((id, i) => board.has(id) === (direct[i] !== null) && board.has(id) === rules.canSeeProspect(rows[i]!, scope.onlyUserId));
+          return agree ? all5.map((id) => (board.has(id) ? '1' : '0')).join('') : 'MISMATCH';
+        });
+      const vs = {
+        member: await seen(member), other: await seen(other), mgr: await seen(mgr),
+        owner: await seen(owner), admin: await seen({ userId: 'usr_vis_admin', role: 'admin' }), viewer: await seen(viewer),
+      };
+      check(
+        'visibility: rep own, manager/owner/admin all, viewer own (none)',
+        JSON.stringify(vs) === JSON.stringify({ member: '10100', other: '01110', mgr: '11111', owner: '11111', admin: '11111', viewer: '00000' }),
+        vs,
+      );
+
+      const tags = await asU(otherU, () => q.listSourceTags(A, vis.prospectScope(other)));
+      check('visibility: source tags only from visible prospects', tags.includes('vis-other') && !tags.includes('vis-member'), tags);
+
+      const before = JSON.stringify(await row(vMine));
+      const hidden = [
+        await asU(otherU, () => m.updateProspect(A, other, vMine, { notes: 'x' })),
+        await asU(otherU, () => m.moveProspectStage(A, other, vMine, 'ready')),
+        await asU(otherU, () => cl.claimProspect(A, other, vMine)),
+        await asU(otherU, () => cl.releaseProspect(A, other, vMine)),
+        await asU(otherU, () => vt.toggleVote(A, other, vMine, 'priority')),
+      ].map((r) => (r.ok ? 'ok' : r.error));
+      const hp = await asU(otherU, () => promoteProspect(A, other, vMine));
+      const hb = await asU(otherU, () => m.bulkMoveStage(A, other, [vMine], 'ready'));
+      const otherScope = vis.prospectScope(other);
+      const ht = await inA((tx) => act.touchProspectActivity(tx, A, vMine, otherScope));
+      check(
+        'visibility: every write on a hidden prospect is not_found and changes nothing',
+        hidden.every((e) => e === 'not_found') && hp.status === 'error' && hp.error === 'not_found' && hb.skipped[0]?.reason === 'not_found' && ht === 'not_found' && JSON.stringify(await row(vMine)) === before,
+        { hidden, hp, hb, ht },
+      );
+
+      const hintRow = [dumpHint('Vis Member Unclaimed')];
+      const hOther = await asU(otherU, () => hintsFor(A, otherScope, hintRow as never));
+      const hMember = await asU(memberU, () => hintsFor(A, vis.prospectScope(member), hintRow as never));
+      check('visibility: duplicate hints never name a hidden prospect', !hOther.some((h) => h.kind === 'prospect') && hMember.some((h) => h.kind === 'prospect'), { hOther, hMember });
+
+      const mgrEdit = await asU(mgrU, () => m.updateProspect(A, mgr, vMine, { notes: 'from manager' }));
+      check("visibility: a manager can edit another team's prospect", mgrEdit.ok, mgrEdit);
+
+      const assign = await asU(ownerU, () => cl.reassignClaim(A, owner, vMine, otherU));
+      check('visibility: an assigned prospect becomes visible to the new holder', assign.ok && (await asU(otherU, () => q.getProspect(A, otherScope, vMine))) !== null, assign);
+
+      // @mentions notify only people who can see the prospect (createCommentAction).
+      const strangerU = `usr_stranger_${stamp}`; // no membership in A
+      const asked = [memberU, otherU, mgrU, ownerU, strangerU];
+      const mOwn = await mk('Vis Mention Own');
+      const mHeld = await mk('Vis Mention Held', held(otherU));
+      const mLapsed = await mk('Vis Mention Lapsed', { ...held(otherU), claimExpiresAt: new Date(Date.now() - 60_000) });
+      const viewersOf = (pid: string, ids = asked) => inA((tx) => vis.prospectViewers(tx, A, pid, ids));
+      const [wOwn, wHeld, wLapsed, wNone, wEmpty] = [
+        await viewersOf(mOwn),
+        await viewersOf(mHeld),
+        await viewersOf(mLapsed),
+        await viewersOf('00000000-0000-0000-0000-000000000000'),
+        await viewersOf(mOwn, []),
+      ];
+      check(
+        'visibility: mentions reach the creator, a live claimer and managers/owners only',
+        wOwn.join() === [memberU, mgrU, ownerU].join() &&
+          wHeld.join() === [memberU, otherU, mgrU, ownerU].join() &&
+          wLapsed.join() === [memberU, mgrU, ownerU].join() &&
+          wNone.length === 0 && wEmpty.length === 0,
+        { wOwn, wHeld, wLapsed, wNone },
+      );
+    }
 
     /* ---------------- imports (Stage 2 Task 6) ---------------- */
     const imp = await import('../src/lib/prospects/import/imports');
@@ -531,7 +624,7 @@ async function main() {
     // Fuzzy company-name search still runs for rows with no exact hit, but only in the first 100 rows.
     const { computeDedupHints } = await import('../src/lib/prospects/import/dedup-hints');
     const fuzzyRows = [dumpRow({ companyName: 'Hintco Zebra' }), ...Array.from({ length: 100 }, (_, i) => dumpRow({ companyName: `Qqzz Filler ${i}` })), dumpRow({ companyName: 'Hintco Zebra' })];
-    const fh = await asA(() => computeDedupHints(A, fuzzyRows as never));
+    const fh = await asA(() => computeDedupHints(A, ALL, fuzzyRows as never));
     check('hints: fuzzy match in the first 100 rows only', fh.some((h) => h.index === 0 && h.kind === 'company' && h.label === 'Hintco Industries') && !fh.some((h) => h.index === 101 && h.kind === 'company'), fh);
 
     // confirm

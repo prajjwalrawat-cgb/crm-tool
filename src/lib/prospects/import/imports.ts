@@ -12,6 +12,7 @@ import { isStorageConfigured, prospectImportsBucket, uploadPrivateFile } from '@
 
 import { emitProspectsCreated, insertProspectRows, MESSAGES, type ProspectEventDeps, UNKNOWN_PRODUCT, UUID_RE } from '../mutations';
 import { normalizeProspectInput, prospectInputSchema, type Actor, type ProspectRowValues } from '../rules';
+import { prospectScope } from '../visibility';
 import { computeDedupHints, type DedupHint } from './dedup-hints';
 import {
   IMPORT_MESSAGES,
@@ -167,7 +168,7 @@ export async function createImport(
 
   let hints: DedupHint[] = [];
   try {
-    hints = await computeDedupHints(tenantId, outcome.rows);
+    hints = await computeDedupHints(tenantId, prospectScope(actor), outcome.rows);
   } catch (err) {
     // Hints are informational: a failure must not lose the parsed import.
     captureError(err, { category: 'prospects.import.hints_failed', severity: 'low' });

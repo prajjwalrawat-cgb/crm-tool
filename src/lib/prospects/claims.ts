@@ -9,8 +9,9 @@ import { can } from '@/lib/rbac';
 import { scopeUsers, type ReportScope } from '@/lib/reports/manager/scope';
 
 import { fail, MAX_BULK, MESSAGES, UUID_RE, type MutationResult } from './mutations';
-import { claimBlock, isClaimActive, releaseBlock, type Actor } from './rules';
+import { canSeeProspect, claimBlock, isClaimActive, releaseBlock, type Actor } from './rules';
 import { getProspectSettingsTx } from './settings';
+import { prospectScope } from './visibility';
 
 const DAY_MS = 86_400_000;
 
@@ -37,7 +38,7 @@ export async function claimProspect(
       .where(and(eq(prospects.tenantId, tenantId), eq(prospects.id, id)))
       .limit(1)
       .for('update');
-    if (!cur) return fail('not_found');
+    if (!cur || !canSeeProspect(cur, prospectScope(actor).onlyUserId, now)) return fail('not_found');
     const block = claimBlock(cur, actor, now);
     if (block) return fail(block);
 
@@ -76,7 +77,7 @@ export async function releaseProspect(
       .where(and(eq(prospects.tenantId, tenantId), eq(prospects.id, id)))
       .limit(1)
       .for('update');
-    if (!cur) return fail('not_found');
+    if (!cur || !canSeeProspect(cur, prospectScope(actor).onlyUserId)) return fail('not_found');
     const block = releaseBlock(cur, actor);
     if (block) return fail(block);
     if (cur.claimedBy !== actor.userId && outsideScope(scope, cur.claimedBy)) return fail('out_of_scope');
@@ -121,7 +122,7 @@ export async function reassignClaim(
       .where(and(eq(prospects.tenantId, tenantId), eq(prospects.id, id)))
       .limit(1)
       .for('update');
-    if (!cur) return { res: fail('not_found') };
+    if (!cur || !canSeeProspect(cur, prospectScope(actor).onlyUserId, now)) return { res: fail('not_found') };
     if (cur.deletedAt) return { res: fail('deleted') };
     if (cur.promotedDealId) return { res: fail('promoted') };
     if (isClaimActive(cur, now) && cur.claimedBy !== actor.userId && outsideScope(scope, cur.claimedBy)) {

@@ -3,6 +3,7 @@ import {
   groupKeyOf,
   normalizeProspectInput,
   editBlock,
+  canSeeProspect,
   claimBlock,
   releaseBlock,
   parseProspectFilters,
@@ -140,6 +141,20 @@ check('rbac: manager bulkParkProspects', can('manager', 'bulkParkProspects') ===
 }
 
 for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${!r.ok && r.detail ? `  ${r.detail}` : ''}`);
+// ---- visibility ----
+{
+  const live = new Date(Date.now() + dayMs);
+  const gone = new Date(Date.now() - dayMs);
+  const v = (createdBy: string | null, claimedBy: string | null = null, claimExpiresAt: Date | null = null) => ({ createdBy, claimedBy, claimExpiresAt });
+  check('see: own unclaimed (also what Ask Mira adds)', canSeeProspect(v('u1'), 'u1'));
+  check("see: not another rep's unclaimed", !canSeeProspect(v('u2'), 'u1'));
+  check('see: live claim, and one that never expires', canSeeProspect(v('u2', 'u1', live), 'u1') && canSeeProspect(v('u2', 'u1'), 'u1'));
+  check('see: not through an expired claim', !canSeeProspect(v('u2', 'u1', gone), 'u1'));
+  check('see: creator still sees it when someone else claims it', canSeeProspect(v('u1', 'u2', live), 'u1'));
+  check('see: no creator and no claim is hidden from reps', !canSeeProspect(v(null), 'u1'));
+  check('see: no restriction (manager, admin, owner) sees everything', canSeeProspect(v(null), null) && canSeeProspect(v('u2', 'u3', live), null));
+}
+
 // ---- source choices ----
 {
   const ws = ['WhatsApp', 'Call', 'Trade show'];

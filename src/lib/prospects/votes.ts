@@ -7,7 +7,8 @@ import { tenantTransaction } from '@/lib/db-context';
 
 import { touchProspectActivity } from './activity';
 import { fail, MESSAGES, UUID_RE, type MutationResult } from './mutations';
-import { editBlock, type Actor } from './rules';
+import { canSeeProspect, editBlock, type Actor } from './rules';
+import { prospectScope } from './visibility';
 
 export type VoteKind = 'know_someone' | 'priority';
 
@@ -24,14 +25,21 @@ export async function toggleVote(
 ): Promise<VoteResult> {
   if (kind !== 'know_someone' && kind !== 'priority') return { ok: false, error: 'invalid', message: MESSAGES.no_permission };
   if (!UUID_RE.test(id)) return fail('not_found') as Extract<MutationResult, { ok: false }>;
+  const scope = prospectScope(actor);
   return tenantTransaction(async (tx): Promise<VoteResult> => {
     const [cur] = await tx
-      .select({ promotedDealId: prospects.promotedDealId, deletedAt: prospects.deletedAt })
+      .select({
+        promotedDealId: prospects.promotedDealId,
+        deletedAt: prospects.deletedAt,
+        createdBy: prospects.createdBy,
+        claimedBy: prospects.claimedBy,
+        claimExpiresAt: prospects.claimExpiresAt,
+      })
       .from(prospects)
       .where(and(eq(prospects.tenantId, tenantId), eq(prospects.id, id)))
       .limit(1)
       .for('update');
-    if (!cur) return fail('not_found') as Extract<MutationResult, { ok: false }>;
+    if (!cur || !canSeeProspect(cur, scope.onlyUserId)) return fail('not_found') as Extract<MutationResult, { ok: false }>;
     const block = editBlock(cur, actor);
     if (block) return fail(block) as Extract<MutationResult, { ok: false }>;
 
@@ -44,7 +52,7 @@ export async function toggleVote(
     const [had] = await tx.select({ k: prospectVotes.kind }).from(prospectVotes).where(mine).limit(1);
     if (had) await tx.delete(prospectVotes).where(mine);
     else await tx.insert(prospectVotes).values({ tenantId, prospectId: id, userId: actor.userId, kind });
-    await touchProspectActivity(tx, tenantId, id);
+    await touchProspectActivity(tx, tenantId, id, scope);
 
     const all = await tx
       .select({ kind: prospectVotes.kind })

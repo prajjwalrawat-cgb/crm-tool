@@ -17,7 +17,8 @@ import { publishRealtimeEvent } from '@/lib/realtime/publisher';
 import { scopeUsers, type ReportScope } from '@/lib/reports/manager/scope';
 
 import { MESSAGES, UUID_RE } from '../mutations';
-import { isClaimActive, type Actor } from '../rules';
+import { canSeeProspect, isClaimActive, type Actor } from '../rules';
+import { prospectScope } from '../visibility';
 import { ensureProspectBoardSource } from './lead-source';
 import { findPromoteCandidates } from './match';
 import { promoteBlock, type MatchCandidate, type PromoteBlock } from './rules';
@@ -205,7 +206,7 @@ async function promoteOne(
       .where(and(eq(prospects.tenantId, tenantId), eq(prospects.id, id)))
       .limit(1)
       .for('update');
-    if (!cur) return { outcome: fail('not_found') };
+    if (!cur || !canSeeProspect(cur, prospectScope(actor).onlyUserId, now)) return { outcome: fail('not_found') };
     const holderInScope = !cur.claimedBy || !scope || scope.userIds === null || scope.userIds.includes(cur.claimedBy);
     const block = promoteBlock(cur, actor, { holderInScope }, now);
     if (block) return { outcome: fail(block) };
