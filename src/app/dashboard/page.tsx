@@ -67,6 +67,7 @@ export default async function DashboardPage({
       tenantId: tenant.id,
       tenantName: tenant.name,
       userId,
+      role: membership.role,
     });
   });
 }

@@ -21,6 +21,8 @@ export type RecordActivityInput = {
   entityId: string;
   action: ActivityAction;
   metadata?: Record<string, unknown>;
+  /** Row timestamp; defaults to the DB clock. For callers with an injected clock. */
+  createdAt?: Date;
 };
 
 /**
@@ -59,6 +61,7 @@ async function writeActivityAndPublish(
       entityId: input.entityId,
       action: input.action,
       metadata: input.metadata ?? {},
+      ...(input.createdAt ? { createdAt: input.createdAt } : {}),
     })
     .returning();
 

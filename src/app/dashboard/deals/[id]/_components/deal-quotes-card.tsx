@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { formatInr } from '@/lib/quotes/editor-form';
 import type { QuoteStatus } from '@/lib/quotes/types';
 
+import { QuoteReplyControl } from './quote-reply-control';
 import { QuoteStatusBadge, formatQuoteListDate } from '../../../quotes/_components/quote-ui';
 
 export type DealQuoteRow = {
@@ -14,13 +15,30 @@ export type DealQuoteRow = {
   totalMinor: number;
   /** ISO timestamp. */
   createdAt: string;
+  /** ISO timestamp; set once the quote has been sent. */
+  sentAt: string | null;
+  /** ISO timestamp when a client reply was recorded by hand. */
+  replyRecordedAt: string | null;
+  replyNote: string | null;
 };
 
 /**
  * The deal's quotes and revisions (read-only). Quotes are created from the
  * Quotes module, where they can be linked to this deal.
  */
-export function DealQuotesCard({ quotes }: { quotes: DealQuoteRow[] }) {
+export function DealQuotesCard({
+  quotes,
+  dealId,
+  canRecordReply,
+}: {
+  quotes: DealQuoteRow[];
+  dealId: string;
+  canRecordReply: boolean;
+}) {
+  // The latest SENT quote (a newer draft does not count), matching what the service accepts.
+  const latestSent = quotes
+    .filter((q) => q.status === 'sent' && q.sentAt)
+    .sort((a, b) => (a.sentAt! < b.sentAt! ? 1 : -1))[0];
   return (
     <section className="rounded-lg border border-slate-200 bg-white p-4 shadow-[0_1px_0_rgba(15,23,42,0.04)]">
       <header className="mb-3 flex items-center justify-between gap-2">
@@ -58,6 +76,16 @@ export function DealQuotesCard({ quotes }: { quotes: DealQuoteRow[] }) {
           ))}
         </ul>
       )}
+      {latestSent ? (
+        <QuoteReplyControl
+          quoteId={latestSent.id}
+          dealId={dealId}
+          quoteLabel={`${latestSent.quoteNumber} Rev ${latestSent.revision}`}
+          recordedOn={latestSent.replyRecordedAt ? formatQuoteListDate(latestSent.replyRecordedAt) : null}
+          recordedNote={latestSent.replyNote}
+          canRecord={canRecordReply}
+        />
+      ) : null}
     </section>
   );
 }

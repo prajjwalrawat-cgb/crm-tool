@@ -51,4 +51,7 @@ export type QuoteListItem = {
   createdBy: string | null;
   createdAt: Date;
   sentAt: Date | null;
+  /** "Client replied" recorded by hand (0083). */
+  replyRecordedAt: Date | null;
+  replyNote: string | null;
 };

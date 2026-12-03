@@ -197,3 +197,30 @@ export type CalendarProvider = (typeof calendarProvider.enumValues)[number];
 export type LocationProvider = (typeof locationProvider.enumValues)[number];
 export type IdentityMatchMethod =
   (typeof identityMatchMethod.enumValues)[number];
+
+/** Today's Focus (0083). */
+export const reminderType = pgEnum('reminder_type', [
+  'overdue_followup',
+  'closing_soon',
+  'warm_stale',
+  'quote_unanswered',
+  'no_next_step',
+]);
+export const reminderStatus = pgEnum('reminder_status', [
+  'open',
+  'snoozed',
+  'done',
+  'dismissed',
+  'resolved',
+]);
+export const focusEvent = pgEnum('focus_event', [
+  'shown',
+  'opened',
+  'actioned',
+  'snoozed',
+  'dismissed',
+  'done',
+]);
+export type ReminderType = (typeof reminderType.enumValues)[number];
+export type ReminderStatus = (typeof reminderStatus.enumValues)[number];
+export type FocusEvent = (typeof focusEvent.enumValues)[number];

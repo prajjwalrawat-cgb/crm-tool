@@ -153,6 +153,10 @@ export const quotes = pgTable(
     totalMinor: bigint('total_minor', { mode: 'number' }).notNull().default(0),
     sentAt: timestamp('sent_at', { withTimezone: true }),
     sentBy: text('sent_by'),
+    // "Client replied" recorded by hand (0083); a new sent revision starts empty.
+    replyRecordedAt: timestamp('reply_recorded_at', { withTimezone: true }),
+    replyRecordedBy: text('reply_recorded_by'),
+    replyNote: text('reply_note'),
     pdfDocumentId: uuid('pdf_document_id').references(() => dealDocuments.id, {
       onDelete: 'no action',
     }),

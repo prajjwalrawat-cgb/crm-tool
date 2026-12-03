@@ -842,6 +842,8 @@ export default async function DealDetailPage({ params }: { params: Params }) {
             />
 
             <DealQuotesCard
+              dealId={deal.id}
+              canRecordReply={canEdit && can(membership.role, 'manageQuotes')}
               quotes={quoteRows.map((q) => ({
                 id: q.id,
                 quoteNumber: q.quoteNumber,
@@ -849,6 +851,9 @@ export default async function DealDetailPage({ params }: { params: Params }) {
                 status: q.status,
                 totalMinor: q.totalMinor,
                 createdAt: q.createdAt.toISOString(),
+                sentAt: q.sentAt ? q.sentAt.toISOString() : null,
+                replyRecordedAt: q.replyRecordedAt ? q.replyRecordedAt.toISOString() : null,
+                replyNote: q.replyNote,
               }))}
             />
 
