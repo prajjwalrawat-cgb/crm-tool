@@ -30,6 +30,39 @@ EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 --> statement-breakpoint
 
+-- Production got an earlier draft of these four tables (text type/status with
+-- CHECKs, reminder_settings.digest_hour/other_stale_days, user_reminders.detail),
+-- so CREATE TABLE IF NOT EXISTS below would keep the wrong shape. Drop the
+-- draft tables, but only when the draft marker column is present AND every
+-- table is empty, so this can never delete real data. On a correct schema the
+-- marker is absent and this is a no-op.
+DO $$
+DECLARE
+  t text;
+  has_rows boolean := false;
+  r boolean;
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = current_schema() AND table_name = 'reminder_settings' AND column_name = 'other_stale_days'
+  ) OR EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = current_schema() AND table_name = 'user_reminders' AND column_name = 'detail'
+  ) THEN
+    FOREACH t IN ARRAY ARRAY['user_reminders', 'reminder_settings', 'focus_events', 'user_focus_state'] LOOP
+      IF to_regclass(quote_ident(t)) IS NOT NULL THEN
+        EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I)', t) INTO r;
+        has_rows := has_rows OR r;
+      END IF;
+    END LOOP;
+    IF has_rows THEN
+      RAISE EXCEPTION '0083: draft Today''s Focus tables contain rows; refusing to drop them. Migrate by hand.';
+    END IF;
+    DROP TABLE IF EXISTS "focus_events", "user_reminders", "reminder_settings", "user_focus_state";
+  END IF;
+END $$;
+--> statement-breakpoint
+
 CREATE TABLE IF NOT EXISTS "user_reminders" (
   "id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
   "tenant_id" uuid NOT NULL REFERENCES "tenants"("id") ON DELETE CASCADE,
