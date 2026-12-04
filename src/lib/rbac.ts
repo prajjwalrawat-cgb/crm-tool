@@ -38,7 +38,9 @@ const PERMISSIONS = {
   hardDeleteContacts: ['owner'],
 
   manageDeals: ['owner', 'admin', 'manager', 'member'],
-  deleteDeals: ['owner', 'admin'],
+  // Managers may soft-delete deals (recoverable by owner/admin from
+  // Recently deleted). Restore and permanent delete stay admin-level.
+  deleteDeals: ['owner', 'admin', 'manager'],
   restoreDeals: ['owner', 'admin'],
   hardDeleteDeals: ['owner'],
   /**
