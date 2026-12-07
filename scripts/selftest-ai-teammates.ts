@@ -118,6 +118,76 @@ async function sectionPrompts() {
   check('loadPrompt missing file throws', threw);
 }
 
+async function sectionPii() {
+  const { toResearchSubject } = await import('../src/lib/ai-teammates/core/tools/types');
+  const { AnthropicWebSearchProvider } = await import('../src/lib/ai-teammates/core/tools/anthropic-web');
+  type Msg = import('@anthropic-ai/sdk').default.Message;
+  type Params = import('@anthropic-ai/sdk').default.MessageCreateParamsNonStreaming;
+
+  const input = {
+    companyName: 'Acme',
+    domain: 'acme.in',
+    personName: 'Ravi',
+    personTitle: 'CFO',
+    phone: '+91 98765 43210',
+    email: 'ravi@gmail.com',
+    notes: 'secret note',
+    transcript: 'call transcript',
+  };
+  const subj = toResearchSubject(input);
+  check('toResearchSubject strips PII', Object.keys(subj).sort().join(',') === 'companyName,domain,personName,personTitle', subj);
+  check('domain that is an email dropped', toResearchSubject({ companyName: 'A', domain: 'ravi@acme.in' }).domain === null);
+  check('domain that is a phone dropped', toResearchSubject({ companyName: 'A', domain: '+91 98765 43210' }).domain === null);
+  check('personName email/phone nulled', toResearchSubject({ companyName: 'A', personName: 'ravi@gmail.com' }).personName === null && toResearchSubject({ companyName: 'A', personName: '98765 43210' }).personName === null);
+  check('fields trimmed to 200', toResearchSubject({ companyName: 'x'.repeat(300) }).companyName.length === 200);
+
+  const mk = (content: unknown[], o: { stop?: string; ws?: number } = {}) =>
+    ({
+      id: 'm', type: 'message', role: 'assistant', model: 'stub', stop_reason: o.stop ?? 'end_turn', content,
+      usage: { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, server_tool_use: { web_search_requests: o.ws ?? 0 } },
+    }) as unknown as Msg;
+  const stub = (m: Msg) => {
+    const calls: Params[] = [];
+    return { calls, create: async (p: Params) => (calls.push(structuredClone(p)), m) };
+  };
+
+  const s1 = stub(mk([]));
+  await new AnthropicWebSearchProvider({ create: s1.create }).gather(subj, {});
+  const payload = JSON.stringify(s1.calls[0]);
+  check('web provider payload has no PII', !payload.includes('98') && !payload.includes('gmail') && !payload.includes('secret note') && payload.includes('Acme') && payload.includes('acme.in'), payload.slice(0, 200));
+  const tools = (s1.calls[0]?.tools ?? []) as unknown as { type: string; max_uses: number }[];
+  check('web provider tools', tools.some((t) => t.type === 'web_search_20260318' && t.max_uses === 5) && tools.some((t) => t.type === 'web_fetch_20260318' && t.max_uses === 5));
+  check('web provider no fallbacks/forced tool_choice', !('fallbacks' in (s1.calls[0] as object)) && !('tool_choice' in (s1.calls[0] as object)));
+
+  const s2 = stub(
+    mk(
+      [
+        { type: 'web_search_tool_result', tool_use_id: 'a', content: [
+          { type: 'web_search_result', url: 'https://n.example/1', title: 'One', page_age: null, encrypted_content: 'x' },
+          { type: 'web_search_result', url: 'https://n.example/2', title: 'Two', page_age: null, encrypted_content: 'y' } ] },
+        { type: 'web_search_tool_result', tool_use_id: 'b', content: { type: 'web_search_tool_result_error', error_code: 'max_uses_exceeded' } },
+      ],
+      { ws: 2 },
+    ),
+  );
+  const r2 = await new AnthropicWebSearchProvider({ create: s2.create }).gather(subj, {});
+  check('web provider parses results and skips errors', r2.sources.length === 2 && r2.sources[0]?.kind === 'search', r2.sources);
+  check('web provider usage', r2.usage?.webSearchUses === 2 && (r2.usage?.costUsd ?? 0) > 0.02, r2.usage);
+
+  const s3 = stub(
+    mk([
+      { type: 'web_fetch_tool_result', tool_use_id: 'c', content: { type: 'web_fetch_result', url: 'https://acme.in', retrieved_at: '2026-01-01T00:00:00Z', content: { type: 'document', title: 'Home', source: { type: 'text', media_type: 'text/plain', data: 'We build pumps' } } } },
+      { type: 'web_fetch_tool_result', tool_use_id: 'd', content: { type: 'web_fetch_tool_error', error_code: 'url_not_accessible' } },
+    ]),
+  );
+  const r3 = await new AnthropicWebSearchProvider({ create: s3.create }).gather(subj, {});
+  check('web provider parses fetch results', r3.sources.length === 1 && r3.sources[0]?.kind === 'website' && r3.sources[0].text === 'We build pumps', r3.sources);
+
+  const s4 = stub(mk([{ type: 'web_search_tool_result', tool_use_id: 'a', content: [{ type: 'web_search_result', url: 'https://x.example', title: 'X', page_age: null, encrypted_content: 'x' }] }], { stop: 'refusal' }));
+  const r4 = await new AnthropicWebSearchProvider({ create: s4.create }).gather(subj, {});
+  check('refusal -> no sources', r4.sources.length === 0);
+}
+
 async function main() {
   const { AgentSettingsSchema } = await import('../src/lib/ai-teammates/core/settings');
   const c = await import('../src/lib/ai-teammates/core/constants');
@@ -155,6 +225,8 @@ async function main() {
   await sectionLlm();
 
   await sectionPrompts();
+
+  await sectionPii();
 
   console.log(`ai-teammates: ${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
