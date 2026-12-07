@@ -18,7 +18,7 @@ export type ResearchSource = {
 
 export interface ResearchProvider {
   readonly id: string;
-  gather(subject: ResearchSubject, opts: { signal?: AbortSignal }): Promise<{ sources: ResearchSource[]; usage?: Partial<LlmUsage> }>;
+  gather(subject: ResearchSubject, opts: { signal?: AbortSignal }): Promise<{ sources: ResearchSource[]; usage?: Partial<LlmUsage>; note?: string }>;
 }
 
 const MAX_LEN = 200;

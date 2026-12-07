@@ -186,6 +186,34 @@ async function sectionPii() {
   const s4 = stub(mk([{ type: 'web_search_tool_result', tool_use_id: 'a', content: [{ type: 'web_search_result', url: 'https://x.example', title: 'X', page_age: null, encrypted_content: 'x' }] }], { stop: 'refusal' }));
   const r4 = await new AnthropicWebSearchProvider({ create: s4.create }).gather(subj, {});
   check('refusal -> no sources', r4.sources.length === 0);
+  // fix round 1
+  const s5 = stub(mk([
+    { type: 'web_search_tool_result', tool_use_id: 'a', content: [{ type: 'web_search_result', url: 'https://n.example/1/', title: 'One', page_age: null, encrypted_content: 'x' }] },
+    { type: 'text', text: 'Acme is expanding.', citations: [{ type: 'web_search_result_location', url: 'https://N.example/1#frag', title: 'One title', cited_text: 'Acme opens new plant', encrypted_index: 'i' }] },
+    { type: 'text', text: ' Hiring up.', citations: [{ type: 'web_search_result_location', url: 'https://other.example/', title: 'Other', cited_text: 'Hiring 200', encrypted_index: 'j' }] },
+  ]));
+  const r5 = await new AnthropicWebSearchProvider({ create: s5.create }).gather(subj, {});
+  const one = r5.sources.find((x) => x.url.includes('n.example'));
+  check('citations merged into same-url source', r5.sources.length === 2 && !!one && one.text.includes('Acme opens new plant') && one.title === 'One title', r5.sources);
+  check('note returned', r5.note === 'Acme is expanding. Hiring up.', r5.note);
+
+  const s6 = stub(mk([{ type: 'web_fetch_tool_result', tool_use_id: 'c', content: { type: 'web_fetch_result', url: 'https://acme.in/a.pdf', retrieved_at: 't', content: { type: 'document', title: 'P', source: { type: 'base64', media_type: 'application/pdf', data: 'JVBERi0x' } } } }]));
+  const r6 = await new AnthropicWebSearchProvider({ create: s6.create }).gather(subj, {});
+  check('base64 pdf fetch skipped', r6.sources.length === 0, r6.sources);
+
+  const fetchBlk = (url: string, data: string) => ({ type: 'web_fetch_tool_result', tool_use_id: 'f', content: { type: 'web_fetch_result', url, retrieved_at: 't', content: { type: 'document', title: 'F', source: { type: 'text', media_type: 'text/plain', data } } } });
+  const searchBlk = (url: string) => ({ type: 'web_search_tool_result', tool_use_id: 's', content: [{ type: 'web_search_result', url, title: 'S', page_age: null, encrypted_content: 'x' }] });
+  for (const order of ['search-first', 'fetch-first']) {
+    const blocks = order === 'search-first' ? [searchBlk('https://Acme.in/page/'), fetchBlk('https://acme.in/page#x', 'FETCHED')] : [fetchBlk('https://acme.in/page#x', 'FETCHED'), searchBlk('https://Acme.in/page/')];
+    const r = await new AnthropicWebSearchProvider({ create: stub(mk(blocks)).create }).gather(subj, {});
+    check(`dedupe prefers fetched text (${order})`, r.sources.length === 1 && r.sources[0]?.text === 'FETCHED' && r.sources[0].kind === 'website', r.sources);
+  }
+  const r7 = await new AnthropicWebSearchProvider({ create: stub(mk([fetchBlk('https://acme.in/big', 'x'.repeat(50_000))])).create }).gather(subj, {});
+  check('fetch text capped at 8000', r7.sources[0]?.text.length === 8000);
+
+  const s8 = stub(mk([]));
+  const r8 = await new AnthropicWebSearchProvider({ create: s8.create }).gather(toResearchSubject({ companyName: '  ' }), {});
+  check('empty companyName -> no call', r8.sources.length === 0 && s8.calls.length === 0);
 }
 
 async function main() {
