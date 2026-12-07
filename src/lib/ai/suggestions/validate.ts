@@ -116,9 +116,15 @@ export function validateFieldValue(
       const n = typeof raw === 'number' ? raw : /^\d{1,3}$/.test(str) ? Number(str) : NaN;
       return Number.isInteger(n) && n >= 0 && n <= 100 ? { ok: true, value: n } : { ok: false, error: 'ICP score must be a whole number from 0 to 100' };
     }
-    // AI Teammates fields (0085): validators arrive with the agent appliers.
+    // AI Teammates fields (0085).
     case 'company_industry':
-    case 'company_domain':
+      return str.length >= 2 && str.length <= 100 ? { ok: true, value: str } : { ok: false, error: 'Industry must be 2–100 characters' };
+    case 'company_domain': {
+      const d = str.toLowerCase().replace(/^[a-z]+:\/\//, '').replace(/^www\./, '').replace(/[/?#].*$/, '');
+      return /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(d) && d.length <= 255
+        ? { ok: true, value: d }
+        : { ok: false, error: 'Not a valid website domain' };
+    }
     case 'competitor':
     case 'lost_reason':
     case 'deal_contact_role':

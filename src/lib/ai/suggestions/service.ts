@@ -6,6 +6,7 @@ import {
   aiSuggestions,
   aiSuggestionSources,
   calls,
+  companies,
   contacts,
   deals,
   emailMessages,
@@ -14,9 +15,11 @@ import {
   prospects,
   type AiSuggestion,
   type MembershipRole,
+  type SuggestionEntityType,
   type SuggestionField,
   type SuggestionSourceType,
   type SuggestionStatus,
+  type SuggestionType,
   type SuggestionValue,
 } from '@/db/schema';
 import { recordActivity } from '@/lib/activity/recorder';
@@ -116,6 +119,17 @@ async function prospectValues(tx: Tx | DbExecutor, tenantId: string, prospectId:
   return { ...p, values };
 }
 
+/** Company fields an agent may propose (0085). A deleted company is not found. */
+async function companyValues(tx: Tx | DbExecutor, tenantId: string, companyId: string) {
+  const [c] = await tx
+    .select({ id: companies.id, industry: companies.industry, domain: companies.domain, ownerId: companies.ownerId })
+    .from(companies)
+    .where(and(eq(companies.id, companyId), eq(companies.tenantId, tenantId), isNull(companies.deletedAt)));
+  if (!c) return null;
+  const values: TargetValues = { company_industry: c.industry ?? null, company_domain: c.domain ?? null };
+  return { ...c, values };
+}
+
 /** The live value of a suggestion's field right now (for stale detection). */
 export async function readLiveValue(tx: Tx, s: Pick<AiSuggestion, 'tenantId' | 'entityType' | 'entityId'> & { field: SuggestionField | null }): Promise<{ found: boolean; value: SuggestionValue }> {
   if (s.field === null || s.field === 'follow_up_task') return { found: true, value: null };
@@ -127,6 +141,10 @@ export async function readLiveValue(tx: Tx, s: Pick<AiSuggestion, 'tenantId' | '
     const c = await contactValues(tx, s.tenantId, s.entityId);
     return c ? { found: true, value: c.values[s.field] ?? null } : { found: false, value: null };
   }
+  if (s.entityType === 'company') {
+    const c = await companyValues(tx, s.tenantId, s.entityId);
+    return c ? { found: true, value: c.values[s.field] ?? null } : { found: false, value: null };
+  }
   const d = await dealValues(tx, s.tenantId, s.entityId);
   return d ? { found: true, value: d.values[s.field] ?? null } : { found: false, value: null };
 }
@@ -134,22 +152,80 @@ export async function readLiveValue(tx: Tx, s: Pick<AiSuggestion, 'tenantId' | '
 /* ------------------------------------------------------------ persistence */
 
 export type NewSuggestion = {
-  entityType: 'deal' | 'contact' | 'lead' | 'prospect';
+  entityType: SuggestionEntityType;
   entityId: string;
-  field: SuggestionField;
+  /** Null for non-field_update agent suggestions (drafts, tasks, contact creation). */
+  field: SuggestionField | null;
   current: SuggestionValue;
   value: SuggestionValue;
-  evidenceQuote: string;
+  evidenceQuote: string | null;
   confidence: number;
+  // AI Teammates (0085). All optional: the call / email / enrichment pipelines omit them.
+  agentKey?: string;
+  suggestionType?: SuggestionType;
+  payload?: Record<string, unknown>;
+  evidence?: unknown[];
+  agentRunId?: string;
 };
+
+/**
+ * Insert one pending suggestion; null when the (source, entity, field) unique
+ * index already holds it. Older pending suggestions for the same entity +
+ * field are superseded (never follow-up tasks or non-field rows, which are
+ * independent).
+ */
+export async function insertSuggestion(
+  tx: Tx,
+  args: { tenantId: string; sourceType: SuggestionSourceType; sourceId: string; model: string },
+  it: NewSuggestion,
+): Promise<string | null> {
+  const rows = await tx
+    .insert(aiSuggestions)
+    .values({
+      tenantId: args.tenantId,
+      entityType: it.entityType,
+      entityId: it.entityId,
+      field: it.field,
+      currentValueAtSuggestion: it.current,
+      suggestedValue: it.value,
+      evidenceQuote: it.evidenceQuote === null ? null : it.evidenceQuote.slice(0, 500),
+      sourceType: args.sourceType,
+      sourceId: args.sourceId,
+      confidence: Math.max(0, Math.min(1, it.confidence)),
+      model: args.model,
+      ...(it.agentKey ? { agentKey: it.agentKey } : {}),
+      ...(it.suggestionType ? { suggestionType: it.suggestionType } : {}),
+      ...(it.agentKey || it.suggestionType ? { targetEntityType: it.entityType, targetEntityId: it.entityId } : {}),
+      ...(it.payload !== undefined ? { payload: it.payload } : {}),
+      ...(it.evidence ? { evidence: it.evidence } : {}),
+      ...(it.agentRunId ? { agentRunId: it.agentRunId } : {}),
+    })
+    .onConflictDoNothing()
+    .returning({ id: aiSuggestions.id });
+  const id = rows[0]?.id;
+  if (!id) return null;
+  if (it.field !== null && it.field !== 'follow_up_task') {
+    await tx
+      .update(aiSuggestions)
+      .set({ status: 'superseded', decidedAt: new Date(), decisionNote: 'Superseded by a newer suggestion' })
+      .where(
+        and(
+          eq(aiSuggestions.tenantId, args.tenantId),
+          eq(aiSuggestions.entityId, it.entityId),
+          eq(aiSuggestions.field, it.field),
+          eq(aiSuggestions.status, 'pending'),
+          ne(aiSuggestions.id, id),
+        ),
+      );
+  }
+  return id;
+}
 
 /**
  * Insert pending suggestions for one source. Idempotent per
  * (source, entity, field) via the unique index. For prospect enrichment
  * (source_type 'enrichment', source_id = prospect id) the evidence quote is
- * the model's reasoning. Older pending suggestions
- * for the same entity + field from other sources are superseded (except
- * follow-up tasks, which are independent).
+ * the model's reasoning.
  */
 export async function persistSuggestions(
   tx: Tx,
@@ -157,39 +233,7 @@ export async function persistSuggestions(
 ): Promise<number> {
   let inserted = 0;
   for (const it of args.items) {
-    const rows = await tx
-      .insert(aiSuggestions)
-      .values({
-        tenantId: args.tenantId,
-        entityType: it.entityType,
-        entityId: it.entityId,
-        field: it.field,
-        currentValueAtSuggestion: it.current,
-        suggestedValue: it.value,
-        evidenceQuote: it.evidenceQuote.slice(0, 500),
-        sourceType: args.sourceType,
-        sourceId: args.sourceId,
-        confidence: Math.max(0, Math.min(1, it.confidence)),
-        model: args.model,
-      })
-      .onConflictDoNothing()
-      .returning({ id: aiSuggestions.id });
-    if (!rows[0]) continue;
-    inserted++;
-    if (it.field !== 'follow_up_task') {
-      await tx
-        .update(aiSuggestions)
-        .set({ status: 'superseded', decidedAt: new Date(), decisionNote: 'Superseded by a newer suggestion' })
-        .where(
-          and(
-            eq(aiSuggestions.tenantId, args.tenantId),
-            eq(aiSuggestions.entityId, it.entityId),
-            eq(aiSuggestions.field, it.field),
-            eq(aiSuggestions.status, 'pending'),
-            ne(aiSuggestions.id, rows[0].id),
-          ),
-        );
-    }
+    if (await insertSuggestion(tx, args, it)) inserted++;
   }
   return inserted;
 }
@@ -722,7 +766,7 @@ async function logDecision(
   await recordActivity(tx, {
     tenantId: s.tenantId,
     actorUserId: userId,
-    entityType: s.entityType === 'contact' || s.entityType === 'prospect' ? s.entityType : 'deal',
+    entityType: s.entityType === 'contact' || s.entityType === 'prospect' || s.entityType === 'company' ? s.entityType : 'deal',
     entityId: s.entityId,
     action: outcome === 'accepted' ? 'ai_suggestion_accepted' : outcome === 'rejected' ? 'ai_suggestion_rejected' : 'ai_suggestion_stale',
     metadata: {

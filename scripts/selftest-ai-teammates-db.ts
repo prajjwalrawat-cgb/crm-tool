@@ -343,6 +343,63 @@ async function sectionGuardrails(ctx: Ctx) {
   check('guardrails: 31 days old is not reuse', (await call(Y, 'new Pune plant')) === false);
 }
 
+async function sectionSuggestions(ctx: Ctx) {
+  const { A, db, inTenant, s } = ctx;
+  const { runWithSystemContext } = await import('../src/lib/db-context');
+  const { createSuggestion, autofillIfEmpty } = await import('../src/lib/ai-teammates/core/suggestions');
+  const svc = await import('../src/lib/ai/suggestions/service');
+  const { companyAppliers } = await import('../src/lib/ai-teammates/vedaa/appliers');
+  const stamp = Date.now();
+  const viewer = { userId: `user_sg_${stamp}`, role: 'owner' as const };
+  const [run] = await inTenant<Array<{ id: string }>>(A, (tx) =>
+    tx.insert(s.agentRuns).values({ tenantId: A, agentKey: 'vedaa', skill: 'research', trigger: 'manual', idempotencyKey: `sg-${stamp}` }).returning(),
+  );
+  const runId = (run as { id: string }).id;
+  const mkProspect = async (name: string, industry: string | null) => {
+    const [p] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.prospects).values({ tenantId: A, companyName: name, sourceTag: 'test', industry }).returning());
+    return (p as { id: string }).id;
+  };
+  const ev = [{ quote: 'We make steel', source_url: 'https://example.test/about' }];
+  const mk = (entityId: string, value: string, confidence: number, extra: Record<string, unknown> = {}) =>
+    inTenant(A, (tx) =>
+      createSuggestion(tx, { tenantId: A, agent: 'vedaa', runId, type: 'field_update', entityType: 'prospect', entityId, field: 'industry', current: null, value, evidence: ev, confidence, ...extra }),
+    );
+  const industryOf = async (id: string) => ((await inTenant(A, (tx) => tx.execute(sql`SELECT industry FROM prospects WHERE id = ${id}`))) as unknown as Array<{ industry: string | null }>)[0]?.industry;
+  const row = async (id: string) => ((await inTenant(A, (tx) => tx.select().from(s.aiSuggestions).where(sql`id = ${id}`))) as Array<typeof s.aiSuggestions.$inferSelect>)[0]!;
+
+  const pEv = await mkProspect(`SG ev ${stamp}`, null);
+  check('suggestions: field_update needs evidence', await throws(() => mk(pEv, 'Steel', 0.9, { evidence: [] })));
+
+  const id1 = await mk(pEv, 'Steel', 0.9);
+  const r1 = await row(id1!);
+  check('suggestions: writes agent columns', r1.sourceType === 'agent' && r1.sourceId === runId && r1.agentKey === 'vedaa' && r1.agentRunId === runId && r1.targetEntityId === pEv && r1.suggestionType === 'field_update', r1);
+  check('suggestions: duplicate pending returns null', (await mk(pEv, 'Steel', 0.9)) === null);
+
+  const pFull = await mkProspect(`SG full ${stamp}`, 'Steel');
+  const sFull = await mk(pFull, 'Metals', 0.95);
+  check('suggestions: autofill only touches empty fields', (await autofillIfEmpty({ tenantId: A, suggestionId: sFull! })) === 'not_empty' && (await industryOf(pFull)) === 'Steel');
+
+  const pLow = await mkProspect(`SG low ${stamp}`, null);
+  const sLow = await mk(pLow, 'Cement', 0.79);
+  check('suggestions: autofill respects 0.8', (await autofillIfEmpty({ tenantId: A, suggestionId: sLow! })) === 'low_confidence' && (await row(sLow!)).status === 'pending' && (await industryOf(pLow)) == null);
+
+  const pOk = await mkProspect(`SG ok ${stamp}`, '  ');
+  const sOk = await mk(pOk, 'Chemicals', 0.85);
+  const res = await autofillIfEmpty({ tenantId: A, suggestionId: sOk! });
+  const rOk = await row(sOk!);
+  const acts = (await db.execute(sql`SELECT metadata FROM activity_logs WHERE tenant_id = ${A} AND entity_id = ${pOk} AND action = 'agent_autofilled' AND actor_user_id = 'agent:vedaa'`)) as unknown as Array<{ metadata: { source_url?: string; field?: string } }>;
+  check('suggestions: autofill applies and logs', res === 'applied' && (await industryOf(pOk)) === 'Chemicals' && rOk.status === 'accepted' && rOk.decidedBy === 'agent:vedaa' && acts.length === 1 && acts[0]!.metadata.source_url === 'https://example.test/about' && acts[0]!.metadata.field === 'industry', { res, rOk, acts });
+
+  const [co] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.companies).values({ tenantId: A, name: `SG Co ${stamp}` }).returning());
+  const coId = (co as { id: string }).id;
+  const sCo = await inTenant(A, (tx) =>
+    createSuggestion(tx, { tenantId: A, agent: 'vedaa', runId, type: 'field_update', entityType: 'company', entityId: coId, field: 'company_industry', current: null, value: 'Pharma', evidence: ev, confidence: 0.6 }),
+  );
+  const dec = await runWithSystemContext(A, () => svc.decideSuggestion({ tenantId: A, viewer, id: sCo!, action: 'accept' }, companyAppliers));
+  const coRow = ((await inTenant(A, (tx) => tx.execute(sql`SELECT industry FROM companies WHERE id = ${coId}`))) as unknown as Array<{ industry: string | null }>)[0];
+  check('suggestions: user accept of company_industry works', dec.ok && coRow?.industry === 'Pharma', { dec, coRow });
+}
+
 async function main() {
   const { db, client } = await import('../src/db/index');
   const s = await import('../src/db/schema');
@@ -364,6 +421,7 @@ async function main() {
     await sectionRuns(ctx);
     await sectionContext(ctx);
     await sectionGuardrails(ctx);
+    await sectionSuggestions(ctx);
   } catch (err) {
     check('selftest crashed', false, String(err));
   } finally {
