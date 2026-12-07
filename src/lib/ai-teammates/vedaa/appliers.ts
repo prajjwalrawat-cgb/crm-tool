@@ -1,36 +1,37 @@
 import 'server-only';
 
-import { and, eq, sql } from 'drizzle-orm';
+import { sql } from 'drizzle-orm';
 
-import { companies, type SuggestionEntityType, type SuggestionField } from '@/db/schema';
-import { tenantTransaction } from '@/lib/db-context';
+import type { SuggestionEntityType, SuggestionField } from '@/db/schema';
+import type { tenantTransaction } from '@/lib/db-context';
 import type { Appliers } from '@/lib/ai/suggestions/service';
 
 type Tx = Parameters<Parameters<typeof tenantTransaction>[0]>[0];
 
+type PatchCompany = (input: { id: string; industry?: string; domain?: string }) => Promise<{ ok: true } | { ok: false; message: string }>;
+
 /**
  * Appliers for company fields, used when a USER accepts a company_industry /
- * company_domain suggestion (as the accepting user; the stale check in
- * decideSuggestion has already run). Companies have no session-free update
- * helper, so this writes the one column directly, tenant-scoped.
+ * company_domain suggestion: the same `patchCompanyAction` an inline edit
+ * calls (manageCompanies check, activity row, realtime event, revalidation),
+ * as the accepting user. The action is session-bound, so it is imported lazily
+ * (keeps the auto-fill path free of it) and can be swapped in tests.
  */
-function viaCompanyColumn(column: 'industry' | 'domain') {
-  return async ({ tenantId, userId, suggestion, value }: Parameters<NonNullable<Appliers['company_industry']>>[0]) => {
-    const rows = await tenantTransaction((tx) =>
-      tx
-        .update(companies)
-        .set({ [column]: String(value), updatedBy: userId, updatedAt: new Date() })
-        .where(and(eq(companies.id, suggestion.entityId), eq(companies.tenantId, tenantId), sql`${companies.deletedAt} IS NULL`))
-        .returning({ id: companies.id }),
-    );
-    return rows.length ? ({ ok: true } as const) : ({ ok: false, message: 'Company not found.' } as const);
+export function makeCompanyAppliers(patch?: PatchCompany): Pick<Appliers, 'company_industry' | 'company_domain'> {
+  const run: PatchCompany = patch ?? (async (input) => (await import('@/app/dashboard/companies/actions')).patchCompanyAction(input));
+  return {
+    async company_industry({ suggestion, value }) {
+      const r = await run({ id: suggestion.entityId, industry: String(value) });
+      return r.ok ? { ok: true } : r;
+    },
+    async company_domain({ suggestion, value }) {
+      const r = await run({ id: suggestion.entityId, domain: String(value) });
+      return r.ok ? { ok: true } : r;
+    },
   };
 }
 
-export const companyAppliers: Pick<Appliers, 'company_industry' | 'company_domain'> = {
-  company_industry: viaCompanyColumn('industry'),
-  company_domain: viaCompanyColumn('domain'),
-};
+export const companyAppliers = makeCompanyAppliers();
 
 /** Whitelist of what an agent may auto-fill: table + column per (entity, field). Identifiers are never user input. */
 const FILL_TARGETS: Partial<Record<SuggestionEntityType, Partial<Record<SuggestionField, { table: string; column: string }>>>> = {
@@ -57,13 +58,16 @@ export async function applyAgentFieldFill(
   tx: Tx,
   a: { tenantId: string; entityType: SuggestionEntityType; entityId: string; field: SuggestionField; value: string },
 ): Promise<FillResult> {
-  const target = FILL_TARGETS[a.entityType]?.[a.field];
+  const byField = Object.hasOwn(FILL_TARGETS, a.entityType) ? FILL_TARGETS[a.entityType] : undefined;
+  const target = byField && Object.hasOwn(byField, a.field) ? byField[a.field] : undefined;
   if (!target) return 'unsupported';
+  // A promoted prospect is read-only (updateProspect refuses it too).
+  const notPromoted = target.table === 'prospects' ? sql`AND promoted_at IS NULL` : sql``;
   const table = sql.identifier(target.table);
   const col = sql.identifier(target.column);
   const locked = (await tx.execute(sql`
     SELECT ${col} AS v FROM ${table}
-    WHERE id = ${a.entityId}::uuid AND tenant_id = ${a.tenantId}::uuid AND deleted_at IS NULL
+    WHERE id = ${a.entityId}::uuid AND tenant_id = ${a.tenantId}::uuid AND deleted_at IS NULL ${notPromoted}
     FOR UPDATE
   `)) as unknown as Array<{ v: string | null }>;
   if (!locked[0]) return 'not_found';
@@ -71,7 +75,7 @@ export async function applyAgentFieldFill(
   if (cur !== null && String(cur).trim() !== '') return 'not_empty';
   const upd = (await tx.execute(sql`
     UPDATE ${table} SET ${col} = ${a.value}, updated_at = now()
-    WHERE id = ${a.entityId}::uuid AND tenant_id = ${a.tenantId}::uuid AND (${col} IS NULL OR btrim(${col}) = '')
+    WHERE id = ${a.entityId}::uuid AND tenant_id = ${a.tenantId}::uuid AND (${col} IS NULL OR btrim(${col}) = '') ${notPromoted}
     RETURNING id
   `)) as unknown as unknown[];
   return upd.length ? 'applied' : 'not_empty';

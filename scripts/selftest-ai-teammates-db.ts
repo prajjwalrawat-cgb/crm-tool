@@ -348,7 +348,7 @@ async function sectionSuggestions(ctx: Ctx) {
   const { runWithSystemContext } = await import('../src/lib/db-context');
   const { createSuggestion, autofillIfEmpty } = await import('../src/lib/ai-teammates/core/suggestions');
   const svc = await import('../src/lib/ai/suggestions/service');
-  const { companyAppliers } = await import('../src/lib/ai-teammates/vedaa/appliers');
+  const { defaultAppliers } = await import('../src/lib/ai/suggestions/appliers');
   const stamp = Date.now();
   const viewer = { userId: `user_sg_${stamp}`, role: 'owner' as const };
   const [run] = await inTenant<Array<{ id: string }>>(A, (tx) =>
@@ -373,11 +373,17 @@ async function sectionSuggestions(ctx: Ctx) {
   const id1 = await mk(pEv, 'Steel', 0.9);
   const r1 = await row(id1!);
   check('suggestions: writes agent columns', r1.sourceType === 'agent' && r1.sourceId === runId && r1.agentKey === 'vedaa' && r1.agentRunId === runId && r1.targetEntityId === pEv && r1.suggestionType === 'field_update', r1);
-  check('suggestions: duplicate pending returns null', (await mk(pEv, 'Steel', 0.9)) === null);
+  const [run2] = await inTenant<Array<{ id: string }>>(A, (tx) =>
+    tx.insert(s.agentRuns).values({ tenantId: A, agentKey: 'vedaa', skill: 'research', trigger: 'manual', idempotencyKey: `sg2-${stamp}` }).returning(),
+  );
+  const runId2 = run2!.id;
+  // A different run: the (source, entity, field) unique index cannot catch this, only the pending-dedup check.
+  check('suggestions: duplicate pending returns null', (await mk(pEv, 'Steel', 0.9, { runId: runId2 })) === null);
+  check('suggestions: a different value from another run is not a duplicate', (await mk(pEv, 'Iron', 0.9, { runId: runId2 })) !== null);
 
   const pFull = await mkProspect(`SG full ${stamp}`, 'Steel');
   const sFull = await mk(pFull, 'Metals', 0.95);
-  check('suggestions: autofill only touches empty fields', (await autofillIfEmpty({ tenantId: A, suggestionId: sFull! })) === 'not_empty' && (await industryOf(pFull)) === 'Steel');
+  check('suggestions: autofill only touches empty fields', (await autofillIfEmpty({ tenantId: A, suggestionId: sFull! })) === 'not_empty' && (await industryOf(pFull)) === 'Steel' && (await row(sFull!)).status === 'pending');
 
   const pLow = await mkProspect(`SG low ${stamp}`, null);
   const sLow = await mk(pLow, 'Cement', 0.79);
@@ -395,9 +401,59 @@ async function sectionSuggestions(ctx: Ctx) {
   const sCo = await inTenant(A, (tx) =>
     createSuggestion(tx, { tenantId: A, agent: 'vedaa', runId, type: 'field_update', entityType: 'company', entityId: coId, field: 'company_industry', current: null, value: 'Pharma', evidence: ev, confidence: 0.6 }),
   );
-  const dec = await runWithSystemContext(A, () => svc.decideSuggestion({ tenantId: A, viewer, id: sCo!, action: 'accept' }, companyAppliers));
+  // ---- autofill hardening
+  const sRej = await mk(await mkProspect(`SG rej ${stamp}`, null), 'Paper', 0.95);
+  const rejRow = await row(sRej!);
+  await runWithSystemContext(A, () => svc.decideSuggestion({ tenantId: A, viewer, id: sRej!, action: 'reject' }, defaultAppliers));
+  check('suggestions: autofill refuses a rejected suggestion', (await autofillIfEmpty({ tenantId: A, suggestionId: sRej! })) === 'not_eligible' && (await row(sRej!)).status === 'rejected' && (await industryOf(rejRow.entityId)) == null);
+
+  check('suggestions: autofill refuses another tenant', (await autofillIfEmpty({ tenantId: ctx.B, suggestionId: sOk! })) === 'not_eligible');
+
+  const pEnr = await mkProspect(`SG enr ${stamp}`, null);
+  const [enr] = await inTenant<Array<{ id: string }>>(A, (tx) =>
+    tx.insert(s.aiSuggestions).values({ tenantId: A, entityType: 'prospect', entityId: pEnr, field: 'industry', suggestedValue: 'Metals', evidenceQuote: 'reasoning', sourceType: 'enrichment', sourceId: pEnr, confidence: 0.95, model: 'm' }).returning({ id: s.aiSuggestions.id }),
+  );
+  check('suggestions: autofill refuses a non-agent (enrichment) suggestion', (await autofillIfEmpty({ tenantId: A, suggestionId: enr!.id })) === 'not_eligible' && (await industryOf(pEnr)) == null && (await row(enr!.id)).status === 'pending');
+
+  const pPro = await mkProspect(`SG promoted ${stamp}`, null);
+  await inTenant(A, (tx) => tx.execute(sql`UPDATE prospects SET promoted_at = now() WHERE id = ${pPro}`));
+  const sPro = await mk(pPro, 'Textiles', 0.95);
+  check('suggestions: autofill refuses a promoted prospect', (await autofillIfEmpty({ tenantId: A, suggestionId: sPro! })) === 'failed' && (await industryOf(pPro)) == null && (await row(sPro!)).status === 'pending');
+
+  const pBad = await mkProspect(`SG bad ${stamp}`, null);
+  const sBad = await mk(pBad, 'x', 0.95);
+  check('suggestions: autofill refuses an invalid value', (await autofillIfEmpty({ tenantId: A, suggestionId: sBad! })) === 'failed' && (await industryOf(pBad)) == null && (await row(sBad!)).status === 'pending');
+
+  const [co2] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.companies).values({ tenantId: A, name: `SG Co2 ${stamp}` }).returning());
+  const sDom = await inTenant(A, (tx) =>
+    createSuggestion(tx, { tenantId: A, agent: 'vedaa', runId, type: 'field_update', entityType: 'company', entityId: co2!.id, field: 'company_domain', current: null, value: 'https://www.Acme-Test.com/about', evidence: ev, confidence: 0.9 }),
+  );
+  const domRes = await autofillIfEmpty({ tenantId: A, suggestionId: sDom! });
+  const dom = ((await inTenant(A, (tx) => tx.execute(sql`SELECT domain FROM companies WHERE id = ${co2!.id}`))) as unknown as Array<{ domain: string | null }>)[0];
+  const domAct = (await db.execute(sql`SELECT 1 FROM activity_logs WHERE tenant_id = ${A} AND entity_id = ${co2!.id} AND entity_type = 'company' AND action = 'agent_autofilled'`)) as unknown as unknown[];
+  check('suggestions: company autofill applies the normalised value', domRes === 'applied' && dom?.domain === 'acme-test.com' && (await row(sDom!)).appliedValue === 'acme-test.com' && domAct.length === 1, { domRes, dom });
+
+  const { applyAgentFieldFill } = await import('../src/lib/ai-teammates/vedaa/appliers');
+  const fill = (entityId: string, field: Parameters<typeof applyAgentFieldFill>[1]['field']) =>
+    inTenant(A, (tx) => applyAgentFieldFill(tx, { tenantId: A, entityType: 'prospect', entityId, field, value: 'Z' }));
+  check('suggestions: applyAgentFieldFill not_found', (await fill('00000000-0000-4000-8000-0000000000aa', 'industry')) === 'not_found');
+  check('suggestions: applyAgentFieldFill unsupported', (await fill(pEv, 'stage')) === 'unsupported');
+
+  // Default appliers, with only the session-bound patchCompanyAction swapped for a stub (as the contact accepts do in
+  // selftest-ai-suggestions-db.ts: server actions need a Clerk session). The stub records what the applier sent.
+  const { companyAppliers, makeCompanyAppliers } = await import('../src/lib/ai-teammates/vedaa/appliers');
+  check('suggestions: default appliers register the company appliers', defaultAppliers.company_industry === companyAppliers.company_industry && defaultAppliers.company_domain === companyAppliers.company_domain);
+  const sent: unknown[] = [];
+  const stub = makeCompanyAppliers(async (input) => {
+    sent.push(input);
+    const i = input as { id: string; industry?: string; domain?: string };
+    await inTenant(A, (tx) => tx.update(s.companies).set({ industry: i.industry ?? undefined, domain: i.domain ?? undefined }).where(sql`id = ${i.id}`));
+    return { ok: true };
+  });
+  const dec = await runWithSystemContext(A, () => svc.decideSuggestion({ tenantId: A, viewer, id: sCo!, action: 'accept' }, { ...defaultAppliers, ...stub }));
   const coRow = ((await inTenant(A, (tx) => tx.execute(sql`SELECT industry FROM companies WHERE id = ${coId}`))) as unknown as Array<{ industry: string | null }>)[0];
-  check('suggestions: user accept of company_industry works', dec.ok && coRow?.industry === 'Pharma', { dec, coRow });
+  check('suggestions: user accept of company_industry goes through patchCompanyAction', dec.ok && coRow?.industry === 'Pharma' && JSON.stringify(sent) === JSON.stringify([{ id: coId, industry: 'Pharma' }]), { dec, coRow, sent });
+
 }
 
 async function main() {

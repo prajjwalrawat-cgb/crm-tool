@@ -11,6 +11,7 @@ import {
 } from '@/db/schema';
 import { recordActivity } from '@/lib/activity/recorder';
 import { insertSuggestion } from '@/lib/ai/suggestions/service';
+import { validateFieldValue } from '@/lib/ai/suggestions/validate';
 import { runWithSystemContext, tenantTransaction } from '@/lib/db-context';
 import { captureError } from '@/lib/observability';
 
@@ -60,7 +61,7 @@ export async function createSuggestion(tx: Tx, s: CreateSuggestionInput): Promis
   if (dup.length) return null;
 
   const quote =
-    s.evidenceQuote ?? s.evidence.find((e) => e.quote)?.quote ?? s.evidence.find((e) => e.source_url)?.source_url ?? null;
+    s.evidenceQuote ?? (Array.isArray(s.evidence) ? s.evidence : []).find((e) => e.quote)?.quote ?? (Array.isArray(s.evidence) ? s.evidence : []).find((e) => e.source_url)?.source_url ?? null;
   return await insertSuggestion(
     tx,
     { tenantId: s.tenantId, sourceType: 'agent', sourceId: s.runId, model: `agent:${s.agent}` },
@@ -91,27 +92,37 @@ export async function autofillIfEmpty(args: {
   tenantId: string;
   suggestionId: string;
   minConfidence?: number;
-}): Promise<'applied' | 'not_empty' | 'low_confidence' | 'failed'> {
+}): Promise<'applied' | 'not_empty' | 'low_confidence' | 'not_eligible' | 'failed'> {
   const min = args.minConfidence ?? 0.8;
   try {
     return await runWithSystemContext(args.tenantId, () =>
       tenantTransaction(async (tx) => {
+        // Lock the suggestion so a concurrent user decision cannot be overwritten.
         const [s] = await tx
           .select()
           .from(aiSuggestions)
-          .where(and(eq(aiSuggestions.id, args.suggestionId), eq(aiSuggestions.tenantId, args.tenantId), eq(aiSuggestions.status, 'pending')));
-        if (!s || !s.field || s.suggestedValue === null || typeof s.suggestedValue === 'object') return 'failed' as const;
+          .where(and(eq(aiSuggestions.id, args.suggestionId), eq(aiSuggestions.tenantId, args.tenantId)))
+          .for('update');
+        // Only Vedaa's own pending field updates may be auto-applied; never legacy / human-pipeline rows.
+        if (!s || s.status !== 'pending' || s.sourceType !== 'agent' || s.agentKey !== 'vedaa' || s.suggestionType !== 'field_update') {
+          return 'not_eligible' as const;
+        }
+        if (!s.field || s.suggestedValue === null || typeof s.suggestedValue === 'object') return 'failed' as const;
         if (s.confidence < min) return 'low_confidence' as const;
-        const value = String(s.suggestedValue).trim();
-        if (!value) return 'failed' as const;
+        // Same validation (and normalisation) the human accept path applies.
+        const checked = validateFieldValue(s.field, s.suggestedValue, { today: new Date().toISOString().slice(0, 10) });
+        if (!checked.ok || checked.value === null || typeof checked.value === 'object') return 'failed' as const;
+        const value = String(checked.value);
         const r = await applyAgentFieldFill(tx, { tenantId: args.tenantId, entityType: s.entityType, entityId: s.entityId, field: s.field, value });
         if (r === 'not_empty') return 'not_empty' as const;
         if (r !== 'applied') return 'failed' as const;
-        await tx
+        const done = await tx
           .update(aiSuggestions)
           .set({ status: 'accepted', decidedBy: VEDAA_ACTOR, decidedAt: new Date(), decisionNote: 'Auto-filled an empty field', appliedValue: value })
-          .where(eq(aiSuggestions.id, s.id));
-        const sourceUrl = (s.evidence as Evidence[]).find((e) => e.source_url)?.source_url ?? null;
+          .where(and(eq(aiSuggestions.id, s.id), eq(aiSuggestions.status, 'pending')))
+          .returning({ id: aiSuggestions.id });
+        if (!done.length) throw new Error('suggestion changed during auto-fill'); // rolls back the fill
+        const sourceUrl = (Array.isArray(s.evidence) ? (s.evidence as Evidence[]) : []).find((e) => e?.source_url)?.source_url ?? null;
         await recordActivity(tx, {
           tenantId: args.tenantId,
           actorUserId: VEDAA_ACTOR,
