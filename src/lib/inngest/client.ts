@@ -106,3 +106,13 @@ export const reportBackfillRequestedEvent = eventType('crm/report.backfill_reque
 export const prospectCreatedEvent = eventType('crm/prospect.created', {
   schema: staticSchema<WorkflowEvents['crm/prospect.created']>(),
 });
+
+/* -------- AI Teammates (0085) -------- */
+
+export const vedaaResearchRequestedEvent = eventType('ai/vedaa.research_requested', {
+  schema: staticSchema<WorkflowEvents['ai/vedaa.research_requested']>(),
+});
+
+export const vedaaCardReadyEvent = eventType('ai/vedaa.card_ready', {
+  schema: staticSchema<WorkflowEvents['ai/vedaa.card_ready']>(),
+});

@@ -468,6 +468,64 @@ async function sectionGuardrails() {
   check('guardrails: wordCount ignores blanks', g.wordCount('  a  b\n c ') === 3 && g.wordCount('') === 0);
 }
 
+function vedaaCard(over: Record<string, unknown> = {}) {
+  return {
+    company: { name: 'Acme', domain: 'acme.test', summary: null, industry: 'Steel', sub_industry: null, size_band: null, hq: null, locations: [] },
+    signals: [
+      { type: 'expansion', summary: 'New plant', date: '2026-10-01', source_url: 'https://acme.test/news' },
+      { type: 'hiring', summary: 'Hiring', date: '2026-09-01', source_url: 'https://evil.test/x' },
+      { type: 'news', summary: 'Award', date: '2026-08-01', source_url: 'https://acme.test/press' },
+    ],
+    pain_hypotheses: [{ pain: 'Capacity', why_we_think_so: 'Plant + award', linked_signal_idx: [0, 1, 2] }],
+    offer_fit: [{ offer_key: 'off-1', fit_score: 80, rationale: 'fits' }],
+    icp_score: 70,
+    icp_reasons: ['big'],
+    personalisation_hooks: [{ hook: 'New plant', source_url: 'https://acme.test/news' }],
+    recommended_first_touch: { channel: 'email', angle: 'plant' },
+    field_suggestions: [{ field: 'industry', current_value: null, suggested_value: 'Steel', source_url: 'https://acme.test/news', confidence: 0.9 }],
+    open_questions: [],
+    confidence: 0.7,
+    ...over,
+  };
+}
+
+async function sectionVedaa() {
+  const { ResearchCardSchema, postProcessCard } = await import('../src/lib/ai-teammates/vedaa/schema');
+  const allowedUrls = new Set(['https://acme.test/news', 'https://acme.test/press']);
+  const now = new Date('2026-12-07T00:00:00Z');
+  const card = ResearchCardSchema.parse(vedaaCard());
+
+  const r1 = postProcessCard(card, { allowedUrls, offeringIds: new Set(), now });
+  check('vedaa: offer_fit dropped when no offerings', r1.card.offer_fit.length === 0 && r1.dropped.offer_fit === 1, r1.dropped);
+
+  const r2 = postProcessCard(card, { allowedUrls, offeringIds: new Set(['off-1']), now });
+  check(
+    'vedaa: signal without allowed url discarded',
+    card.signals.length === 3 && r2.card.signals.length === 2 && r2.dropped.signals === 1 &&
+      JSON.stringify(r2.card.pain_hypotheses[0]?.linked_signal_idx) === '[0,1]' && r2.card.signals[1]?.summary === 'Award' && r2.card.offer_fit.length === 1,
+    { signals: r2.card.signals, ph: r2.card.pain_hypotheses, dropped: r2.dropped },
+  );
+
+  const old = ResearchCardSchema.parse(vedaaCard({ signals: [{ type: 'news', summary: 'Old', date: '2025-10-01', source_url: 'https://acme.test/news' }, { type: 'news', summary: 'New', date: '2026-11-01', source_url: 'https://acme.test/news' }] }));
+  const r3 = postProcessCard(old, { allowedUrls, offeringIds: new Set(), now });
+  check('vedaa: old signal flagged stale', r3.card.signals[0]?.stale === true && r3.card.signals[1]?.stale !== true, r3.card.signals);
+
+  const hook = { hook: 'h', source_url: 'https://acme.test/news' };
+  const four = ResearchCardSchema.safeParse(vedaaCard({ personalisation_hooks: [hook, hook, hook, hook] }));
+  const three = ResearchCardSchema.safeParse(vedaaCard({ personalisation_hooks: [hook, hook, hook] }));
+  check('vedaa: hooks capped at 3 by schema', !four.success && three.success);
+
+  const bad = ResearchCardSchema.safeParse(vedaaCard({ field_suggestions: [{ field: 'stage', current_value: null, suggested_value: 'won', source_url: 'https://acme.test/news', confidence: 0.9 }] }));
+  const range = ResearchCardSchema.safeParse(vedaaCard({ icp_score: 101 }));
+  check('vedaa: schema rejects unknown field and out-of-range icp', !bad.success && !range.success);
+
+  const r4 = postProcessCard(
+    ResearchCardSchema.parse(vedaaCard({ personalisation_hooks: [{ hook: 'x', source_url: 'https://other.test' }], field_suggestions: [{ field: 'industry', current_value: null, suggested_value: 'S', source_url: 'https://other.test', confidence: 0.9 }] })),
+    { allowedUrls, offeringIds: new Set(), now },
+  );
+  check('vedaa: unsourced hooks and field suggestions dropped', r4.card.personalisation_hooks.length === 0 && r4.card.field_suggestions.length === 0 && r4.dropped.personalisation_hooks === 1 && r4.dropped.field_suggestions === 1, r4.dropped);
+}
+
 async function main() {
   const { AgentSettingsSchema } = await import('../src/lib/ai-teammates/core/settings');
   const c = await import('../src/lib/ai-teammates/core/constants');
@@ -513,6 +571,8 @@ async function main() {
   await sectionBudget();
 
   await sectionGuardrails();
+
+  await sectionVedaa();
 
   console.log(`ai-teammates: ${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
