@@ -117,8 +117,8 @@ async function prospectValues(tx: Tx | DbExecutor, tenantId: string, prospectId:
 }
 
 /** The live value of a suggestion's field right now (for stale detection). */
-export async function readLiveValue(tx: Tx, s: Pick<AiSuggestion, 'tenantId' | 'entityType' | 'entityId' | 'field'>): Promise<{ found: boolean; value: SuggestionValue }> {
-  if (s.field === 'follow_up_task') return { found: true, value: null };
+export async function readLiveValue(tx: Tx, s: Pick<AiSuggestion, 'tenantId' | 'entityType' | 'entityId'> & { field: SuggestionField | null }): Promise<{ found: boolean; value: SuggestionValue }> {
+  if (s.field === null || s.field === 'follow_up_task') return { found: true, value: null };
   if (s.entityType === 'prospect') {
     const p = await prospectValues(tx, s.tenantId, s.entityId);
     return p ? { found: true, value: p.values[s.field] ?? null } : { found: false, value: null };
@@ -235,7 +235,7 @@ export type RunResult = { status: 'done'; created: number; dropped: number } | {
 
 async function runExtraction(args: {
   tenantId: string;
-  sourceType: Exclude<SuggestionSourceType, 'enrichment'>;
+  sourceType: Exclude<SuggestionSourceType, 'enrichment' | 'agent'>;
   sourceId: string;
   text: string;
   date: string;
@@ -458,7 +458,10 @@ function scopeSql(scope: SuggestionScope) {
   return sql`${ownerExpr} IN (${sql.join(scope.userIds.map((u) => sql`${u}`), sql`, `)})`;
 }
 
-export type SuggestionRow = AiSuggestion & {
+/** The legacy field_update shape: field and evidenceQuote are non-null here (agent draft rows are not read by this pipeline). */
+export type SuggestionRow = Omit<AiSuggestion, 'field' | 'evidenceQuote'> & {
+  field: SuggestionField;
+  evidenceQuote: string;
   ownerId: string | null;
   dealId: string | null;
   entityName: string | null;
@@ -544,6 +547,15 @@ function toRow(r: Record<string, unknown>): SuggestionRow {
     decisionNote: (r.decision_note as string | null) ?? null,
     appliedValue: (r.applied_value ?? null) as SuggestionValue,
     liveValueAtDecision: (r.live_value_at_decision ?? null) as SuggestionValue,
+    agentKey: (r.agent_key as string | null) ?? null,
+    suggestionType: (r.suggestion_type ?? 'field_update') as SuggestionRow['suggestionType'],
+    targetEntityType: (r.target_entity_type as string | null) ?? null,
+    targetEntityId: (r.target_entity_id as string | null) ?? null,
+    payload: r.payload ?? null,
+    evidence: (r.evidence ?? []) as unknown[],
+    editedPayload: r.edited_payload ?? null,
+    reviewReasonCode: (r.review_reason_code ?? null) as SuggestionRow['reviewReasonCode'],
+    agentRunId: (r.agent_run_id as string | null) ?? null,
     ownerId: (r.owner_id_resolved as string | null) ?? null,
     dealId: (r.deal_id_resolved as string | null) ?? null,
     entityName: (r.entity_name as string | null) ?? null,
@@ -568,7 +580,7 @@ export async function countMyPending(tenantId: string, userId: string): Promise<
 
 export type ApplyResult = { ok: true } | { ok: false; message: string };
 export type ApplyContext = { tenantId: string; userId: string; role: MembershipRole; suggestion: SuggestionRow; value: SuggestionValue };
-export type Appliers = Record<SuggestionField, (ctx: ApplyContext) => Promise<ApplyResult>>;
+export type Appliers = Partial<Record<SuggestionField, (ctx: ApplyContext) => Promise<ApplyResult>>>;
 
 export type DecideInput = {
   tenantId: string;
@@ -661,7 +673,10 @@ export async function decideSuggestion(input: DecideInput, appliers: Appliers): 
   // Apply through the normal edit path, as this user.
   let applied: ApplyResult;
   try {
-    applied = await appliers[s.field]({ tenantId: input.tenantId, userId: input.viewer.userId, role: input.viewer.role, suggestion: s, value });
+    const applier = appliers[s.field];
+    applied = applier
+      ? await applier({ tenantId: input.tenantId, userId: input.viewer.userId, role: input.viewer.role, suggestion: s, value })
+      : { ok: false, message: 'This kind of suggestion cannot be applied yet.' };
   } catch (err) {
     captureError(err, { category: 'ai.suggestions.apply', retryable: false, fields: { suggestionId: s.id, field: s.field } });
     applied = { ok: false, message: 'Could not apply the change.' };

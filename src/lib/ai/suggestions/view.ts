@@ -14,6 +14,12 @@ export const FIELD_LABELS: Record<SuggestionField, string> = {
   size_band: 'Company size',
   product_fit: 'Product fit',
   icp_score: 'ICP score',
+  company_industry: 'Company industry',
+  company_domain: 'Company website',
+  competitor: 'Competitor',
+  lost_reason: 'Lost reason',
+  deal_contact_role: 'Contact role on deal',
+  contact_create: 'New contact',
 };
 
 /** Client-safe view of a suggestion. Built on the server, rendered by SuggestionItem. */

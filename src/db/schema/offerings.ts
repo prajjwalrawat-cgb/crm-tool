@@ -3,6 +3,7 @@ import {
   boolean,
   index,
   integer,
+  jsonb,
   pgTable,
   text,
   timestamp,
@@ -39,6 +40,14 @@ export const offerings = pgTable(
     active: boolean('active').notNull().default(true),
     /** Display order WITHIN a category; ties break by name. Spaced by 10. */
     sortOrder: integer('sort_order').notNull().default(0),
+    // Offer library for AI Teammates (0085)
+    oneLiner: text('one_liner'),
+    targetPersonas: text('target_personas').array().notNull().default([]),
+    painPoints: text('pain_points').array().notNull().default([]),
+    approvedClaims: jsonb('approved_claims').$type<unknown[]>().notNull().default([]),
+    caseStudies: jsonb('case_studies').$type<unknown[]>().notNull().default([]),
+    bannedClaims: text('banned_claims').array().notNull().default([]),
+    toneRules: text('tone_rules'),
     createdAt: timestamp('created_at', { withTimezone: true })
       .notNull()
       .defaultNow(),

@@ -116,6 +116,14 @@ export function validateFieldValue(
       const n = typeof raw === 'number' ? raw : /^\d{1,3}$/.test(str) ? Number(str) : NaN;
       return Number.isInteger(n) && n >= 0 && n <= 100 ? { ok: true, value: n } : { ok: false, error: 'ICP score must be a whole number from 0 to 100' };
     }
+    // AI Teammates fields (0085): validators arrive with the agent appliers.
+    case 'company_industry':
+    case 'company_domain':
+    case 'competitor':
+    case 'lost_reason':
+    case 'deal_contact_role':
+    case 'contact_create':
+      return { ok: false, error: `No validator for ${field} yet` };
   }
 }
 

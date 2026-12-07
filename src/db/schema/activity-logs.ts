@@ -98,6 +98,9 @@ export const ACTIVITY_ACTIONS = [
   'ai_suggestion_rejected',
   /** Accept refused because the field changed since the suggestion (metadata.live). */
   'ai_suggestion_stale',
+  /** AI Teammates (0085): an agent finished a research run / auto-filled fields. */
+  'agent_researched',
+  'agent_autofilled',
 ] as const;
 export type ActivityAction = (typeof ACTIVITY_ACTIONS)[number];
 
