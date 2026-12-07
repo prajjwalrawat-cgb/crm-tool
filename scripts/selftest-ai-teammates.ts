@@ -118,6 +118,151 @@ async function sectionPrompts() {
   check('loadPrompt missing file throws', threw);
 }
 
+async function sectionFetch() {
+  const { WebsiteFetchProvider, htmlToText } = await import('../src/lib/ai-teammates/core/tools/website-fetch');
+  const pub = async () => ['93.184.216.34'];
+  const html = (body: string, status = 200, ct = 'text/html; charset=utf-8') => new Response(body, { status, headers: { 'content-type': ct } });
+  const mk = (handler: (url: string, init?: RequestInit) => Response | Promise<Response>, o: Record<string, unknown> = {}) => {
+    const calls: string[] = [];
+    const fetchImpl = (async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      calls.push(url);
+      return handler(url, init);
+    }) as unknown as typeof fetch;
+    return { calls, p: new WebsiteFetchProvider({ fetchImpl, resolveHost: pub, ...o }) };
+  };
+  const run = (p: InstanceType<typeof WebsiteFetchProvider>, domain: string | null) => p.gather({ companyName: 'Acme', domain }, {});
+
+  // refuses private/malformed
+  {
+    let ok = true;
+    const bad = ['localhost', '10.0.0.5', 'ftp://x.com', 'acme', '', '[::1]', 'http://a@b.com', 'acme.com:8080', 'http://[::ffff:10.0.0.1]/'];
+    const seen: unknown[] = [];
+    for (const d of bad) {
+      const { calls, p } = mk(() => html('x'));
+      try {
+        const r = await run(p, d);
+        if (r.sources.length !== 0 || calls.length !== 0) { ok = false; seen.push([d, calls]); }
+      } catch (e) { ok = false; seen.push([d, String(e)]); }
+    }
+    check('fetch refuses private and malformed hosts', ok, seen);
+  }
+  // null domain
+  check('fetch null domain empty', (await run(mk(() => html('x')).p, null)).sources.length === 0);
+  // resolved IP checks
+  {
+    const priv = ['127.0.0.1', '10.1.1.1', '172.16.0.1', '172.31.255.255', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '224.0.0.1', '255.255.255.255', '::', '::1', 'fc00::1', 'fd12::1', 'fe80::1', 'ff02::1', '::ffff:10.0.0.1', '::ffff:7f00:1'];
+    const bad: string[] = [];
+    for (const ip of priv) {
+      const calls: string[] = [];
+      const p = new WebsiteFetchProvider({ fetchImpl: (async (u: unknown) => { calls.push(String(u)); return html('x'); }) as unknown as typeof fetch, resolveHost: async () => [ip] });
+      const r = await run(p, 'acme.com');
+      if (r.sources.length || calls.length) bad.push(ip);
+    }
+    check('fetch refuses non-public resolved IPs', bad.length === 0, bad);
+    const calls: string[] = [];
+    const p = new WebsiteFetchProvider({ fetchImpl: (async (u: unknown) => { calls.push(String(u)); return html('x'); }) as unknown as typeof fetch, resolveHost: async () => ['93.184.216.34', '10.0.0.1'] });
+    const r = await run(p, 'acme.com');
+    check('fetch refuses host with one public + one private IP', r.sources.length === 0 && calls.length === 0, calls);
+    const m = mk(() => html('<p>hi</p>'), { resolveHost: async () => ['93.184.216.34', '2606:2800:220:1::1'] });
+    check('fetch allows public v4+v6', (await run(m.p, 'acme.com')).sources.length === 1);
+  }
+  // redirect to private
+  {
+    const { calls, p } = mk((u) => (u.endsWith('/robots.txt') ? html('', 404) : new Response(null, { status: 302, headers: { location: 'http://169.254.169.254/' } })));
+    const r = await run(p, 'acme.com');
+    check('redirect to private host is refused', r.sources.length === 0 && !calls.some((c) => c.includes('169.254')), calls);
+  }
+  // relative redirect followed, hop limit
+  {
+    const { calls, p } = mk((u) => {
+      if (u.endsWith('/robots.txt')) return html('', 404);
+      if (u === 'https://acme.com/') return new Response(null, { status: 301, headers: { location: '/home' } });
+      return html('<p>Welcome home</p>');
+    });
+    const r = await run(p, 'acme.com');
+    check('relative redirect followed', r.sources.length === 1 && r.sources[0].url === 'https://acme.com/home' && r.sources[0].text.includes('Welcome'), { calls, r });
+    let calls_n = 0;
+    const loop = mk((u) => (u.endsWith('/robots.txt') ? html('', 404) : new Response(null, { status: 302, headers: { location: `/n${calls_n++}` } })));
+    const r2 = await run(loop.p, 'acme.com');
+    check('redirect hop limit 3', r2.sources.length === 0 && loop.calls.filter((c) => !c.endsWith('/robots.txt')).length <= 4, loop.calls);
+    const port = mk((u) => (u.endsWith('/robots.txt') ? html('', 404) : new Response(null, { status: 302, headers: { location: 'https://acme.com:8443/x' } })));
+    const r3 = await run(port.p, 'acme.com');
+    check('redirect to bad port refused', r3.sources.length === 0 && !port.calls.some((c) => c.includes('8443')), port.calls);
+  }
+  // body cap
+  {
+    const big = 'a'.repeat(1_000_000);
+    const { p } = mk((u) => (u.endsWith('/robots.txt') ? html('', 404) : html(`<p>${big}</p>`)));
+    const r = await run(p, 'acme.com');
+    check('body capped at 200KB', r.sources.length === 1 && r.sources[0].text.length <= 200_000, r.sources[0]?.text.length);
+    check('text capped at 8000 chars', r.sources[0].text.length <= 8_000, r.sources[0]?.text.length);
+    let pulled = 0;
+    const stream = new ReadableStream<Uint8Array>({ pull(c) { pulled += 100_000; c.enqueue(new Uint8Array(100_000).fill(97)); if (pulled > 5_000_000) c.close(); } });
+    const m = mk((u) => (u.endsWith('/robots.txt') ? html('', 404) : new Response(stream, { headers: { 'content-type': 'text/plain' } })));
+    const r2 = await run(m.p, 'acme.com');
+    check('stream stops at maxBytes', r2.sources.length === 1 && pulled < 1_000_000, pulled);
+  }
+  // timeout
+  {
+    const { p } = mk((_u, init) => new Promise<Response>((_res, rej) => init?.signal?.addEventListener('abort', () => rej(new Error('aborted')))), { timeoutMs: 50 });
+    const t0 = Date.now();
+    const r = await run(p, 'acme.com');
+    check('timeout at 10s', r.sources.length === 0 && Date.now() - t0 < 500, Date.now() - t0);
+    const stuck = mk(() => new Promise<Response>(() => {}), { timeoutMs: 50 });
+    const t1 = Date.now();
+    const r2 = await run(stuck.p, 'acme.com');
+    check('timeout even if fetch ignores abort', r2.sources.length === 0 && Date.now() - t1 < 500, Date.now() - t1);
+  }
+  // opts.signal
+  {
+    const ac = new AbortController();
+    ac.abort();
+    const { calls, p } = mk(() => html('x'));
+    const r = await p.gather({ companyName: 'A', domain: 'acme.com' }, { signal: ac.signal });
+    check('pre-aborted signal yields nothing', r.sources.length === 0 && calls.length === 0, calls);
+  }
+  // robots
+  {
+    const { calls, p } = mk((u) => (u.endsWith('/robots.txt') ? html('User-agent: *\nDisallow: /', 200, 'text/plain') : html('<p>x</p>')));
+    const r = await run(p, 'acme.com');
+    check('robots disallow honoured', r.sources.length === 0 && calls.length === 1 && calls[0].endsWith('/robots.txt'), calls);
+    const b = mk((u) => (u.endsWith('/robots.txt') ? html('User-agent: SaleinxBot\nDisallow: /\n\nUser-agent: *\nAllow: /', 200, 'text/plain') : html('<p>x</p>')));
+    check('robots SaleinxBot group honoured', (await run(b.p, 'acme.com')).sources.length === 0);
+    const c = mk((u) => (u.endsWith('/robots.txt') ? html('User-agent: googlebot\nDisallow: /', 200, 'text/plain') : html('<p>x</p>')));
+    check('robots other agents ignored', (await run(c.p, 'acme.com')).sources.length === 1);
+    const d = mk((u) => (u.endsWith('/robots.txt') ? html('User-agent: *\nDisallow: /private', 200, 'text/plain') : html('<a href="/about">a</a><a href="/private/products">p</a>')));
+    const r4 = await run(d.p, 'acme.com');
+    check('robots path-specific disallow', r4.sources.length === 2 && !d.calls.some((x) => x.includes('/private')), d.calls);
+    check('robots fetched once per host', d.calls.filter((x) => x.endsWith('/robots.txt')).length === 1, d.calls);
+  }
+  // pdf
+  {
+    const { p } = mk((u) => (u.endsWith('/robots.txt') ? html('', 404) : html('%PDF-1.4', 200, 'application/pdf')));
+    check('pdf skipped', (await run(p, 'acme.com')).sources.length === 0);
+  }
+  // crawl
+  {
+    const home = '<title>Acme Corp</title><a href="/about-us">A</a><a href="/blog/x">B</a><a href="https://evil.com/about">C</a><a href="/products">P</a><a href="//evil.com/careers">D</a>';
+    const { calls, p } = mk((u) => (u.endsWith('/robots.txt') ? html('', 404) : u === 'https://acme.com/' ? html(home) : html('<p>sub</p>')));
+    const r = await run(p, 'https://acme.com');
+    const urls = r.sources.map((s) => s.url);
+    check('crawl picks same-host matching links', urls.length === 3 && urls.includes('https://acme.com/about-us') && urls.includes('https://acme.com/products') && !calls.some((c) => c.includes('evil')), calls);
+    check('source fields', r.sources[0].kind === 'website' && r.sources[0].title === 'Acme Corp' && !!r.sources[0].fetchedAt, r.sources[0]);
+    const lim = mk((u) => (u.endsWith('/robots.txt') ? html('', 404) : u === 'https://acme.com/' ? html(['about', 'company', 'products', 'services', 'careers', 'news'].map((x) => `<a href="/${x}">x</a>`).join('')) : html('<p>s</p>')), { maxPages: 3 });
+    check('maxPages respected', (await run(lim.p, 'acme.com')).sources.length === 3);
+    const err = mk((u) => { if (u.endsWith('/robots.txt')) return html('', 404); throw new Error('boom'); });
+    let threw = false;
+    try { await run(err.p, 'acme.com'); } catch { threw = true; }
+    check('fetch errors do not throw', !threw);
+  }
+  // htmlToText
+  {
+    const t = htmlToText('<html><head><style>.a{color:red}</style><script>alert(1)</script></head><body><nav>MENU</nav><h1>Hello</h1>\n\n<p>World   &amp; co</p><footer>FOOT</footer></body></html>');
+    check('htmlToText strips scripts', t === 'Hello World & co', t);
+  }
+}
+
 async function sectionPii() {
   const { toResearchSubject } = await import('../src/lib/ai-teammates/core/tools/types');
   const { AnthropicWebSearchProvider } = await import('../src/lib/ai-teammates/core/tools/anthropic-web');
@@ -255,6 +400,8 @@ async function main() {
   await sectionPrompts();
 
   await sectionPii();
+
+  await sectionFetch();
 
   console.log(`ai-teammates: ${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
