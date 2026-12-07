@@ -127,6 +127,48 @@ async function sectionSchema(ctx: Ctx) {
   );
 }
 
+async function sectionSettings(ctx: Ctx) {
+  const { A, db } = ctx;
+  const { runWithSystemContext } = await import('../src/lib/db-context');
+  const st = await import('../src/lib/ai-teammates/core/settings');
+  const inA = <T>(fn: () => Promise<T>) => runWithSystemContext(A, fn);
+
+  const r0 = await inA(() => st.agentActive(A, 'vedaa', 'research'));
+  check('settings: no row -> defaults, inactive', !r0.ok, r0);
+  const g0 = await inA(() => st.getAgentSettings(A, 'vedaa'));
+  check('settings: no row returns defaults', g0.enabled === false && g0.settings.idleDays === 7);
+
+  await inA(() => st.updateAgentSettings(A, 'vedaa', { enabled: true, settings: { skills: { research: { enabled: true } } } }, 'user-1'));
+  const r1 = await inA(() => st.agentActive(A, 'vedaa', 'research', 'lead_created'));
+  check('settings: enable then active', r1.ok === true, r1);
+  const r1b = await inA(() => st.agentActive(A, 'vedaa', 'enrich'));
+  check('settings: other skill still inactive', !r1b.ok, r1b);
+
+  await inA(() => st.updateAgentSettings(A, 'vedaa', { settings: { triggers: { lead_created: false } } }, 'user-1'));
+  const r1c = await inA(() => st.agentActive(A, 'vedaa', 'research', 'lead_created'));
+  const g1 = await inA(() => st.getAgentSettings(A, 'vedaa'));
+  check('settings: trigger toggle blocks, skill kept', !r1c.ok && g1.settings.skills.research.enabled === true, { r1c, g1 });
+
+  const prevCap = process.env.AGENT_DAILY_COST_CAP_USD;
+  delete process.env.AGENT_DAILY_COST_CAP_USD;
+  check('settings: cost cap default 5', (await inA(() => st.getWorkspaceCostCapUsd(A))) === 5);
+  await inA(() => st.updateAgentSettings(A, 'vedaa', { settings: { dailyCostCapUsd: 12 } }, 'user-1'));
+  check('settings: cost cap from vedaa row', (await inA(() => st.getWorkspaceCostCapUsd(A))) === 12);
+  if (prevCap !== undefined) process.env.AGENT_DAILY_COST_CAP_USD = prevCap;
+
+  delete process.env.AGENTS_FULL_AUTO;
+  check(
+    'settings: full_auto rejected without flag',
+    await throws(() => inA(() => st.updateAgentSettings(A, 'vedaa', { settings: { skills: { research: { autonomy: 'full_auto' } } } }, 'user-1'))),
+  );
+
+  await db.execute(sql`INSERT INTO organization_settings (tenant_id) VALUES (${A}) ON CONFLICT (tenant_id) DO NOTHING`);
+  await db.execute(sql`UPDATE organization_settings SET ai_enabled = false WHERE tenant_id = ${A}`);
+  const r2 = await inA(() => st.agentActive(A, 'vedaa', 'research'));
+  check('settings: org ai off blocks', !r2.ok && r2.reason.includes('AI is turned off'), r2);
+  await db.execute(sql`UPDATE organization_settings SET ai_enabled = true WHERE tenant_id = ${A}`);
+}
+
 async function main() {
   const { db, client } = await import('../src/db/index');
   const s = await import('../src/db/schema');
@@ -143,6 +185,7 @@ async function main() {
 
   try {
     await sectionSchema(ctx);
+    await sectionSettings(ctx);
   } catch (err) {
     check('selftest crashed', false, String(err));
   } finally {
