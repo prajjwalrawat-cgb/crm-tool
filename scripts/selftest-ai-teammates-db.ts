@@ -169,6 +169,35 @@ async function sectionSettings(ctx: Ctx) {
   await db.execute(sql`UPDATE organization_settings SET ai_enabled = true WHERE tenant_id = ${A}`);
 }
 
+async function sectionCost(ctx: Ctx) {
+  const { A, db, inTenant, s } = ctx;
+  const { runWithSystemContext } = await import('../src/lib/db-context');
+  const { checkCap, spendTodayUsd } = await import('../src/lib/ai-teammates/core/cost');
+  const inA = <T>(fn: () => Promise<T>) => runWithSystemContext(A, fn);
+  const prevCap = process.env.AGENT_DAILY_COST_CAP_USD;
+  process.env.AGENT_DAILY_COST_CAP_USD = '5';
+  const stamp = Date.now();
+  const mk = (idem: string, cost: string, createdAt?: Date) =>
+    inTenant(A, (tx) =>
+      tx.insert(s.agentRuns).values({
+        tenantId: A, agentKey: 'vedaa', skill: 'research', trigger: 'manual', idempotencyKey: `cost-${stamp}-${idem}`,
+        costUsd: cost, ...(createdAt ? { createdAt } : {}),
+      }),
+    );
+  await db.execute(sql`DELETE FROM agent_runs WHERE tenant_id = ${A}`);
+  await db.execute(sql`DELETE FROM agent_settings WHERE tenant_id = ${A}`);
+  await mk('today', '4.99');
+  const over = await inA(() => checkCap(A, 0.02));
+  const under = await inA(() => checkCap(A, 0.005));
+  check('cost: cap skip', !over.ok && over.spent === 4.99 && over.cap === 5, over);
+  check('cost: under cap ok', under.ok === true, under);
+  await mk('old', '100', new Date(Date.now() - 2 * 86_400_000));
+  const spent = await inA(() => spendTodayUsd(A));
+  check('cost: yesterday not counted', spent === 4.99, spent);
+  if (prevCap === undefined) delete process.env.AGENT_DAILY_COST_CAP_USD;
+  else process.env.AGENT_DAILY_COST_CAP_USD = prevCap;
+}
+
 async function main() {
   const { db, client } = await import('../src/db/index');
   const s = await import('../src/db/schema');
@@ -186,6 +215,7 @@ async function main() {
   try {
     await sectionSchema(ctx);
     await sectionSettings(ctx);
+    await sectionCost(ctx);
   } catch (err) {
     check('selftest crashed', false, String(err));
   } finally {

@@ -14,6 +14,78 @@ function check(name: string, ok: boolean, detail?: unknown) {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${!ok && detail !== undefined ? `  ${JSON.stringify(detail)}` : ''}`);
 }
 
+async function sectionLlm() {
+  const { z } = await import('zod');
+  const { callStructured } = await import('../src/lib/ai-teammates/core/llm');
+  const { costUsd } = await import('../src/lib/ai-teammates/core/cost');
+  type Msg = import('@anthropic-ai/sdk').default.Message;
+  type Params = import('@anthropic-ai/sdk').default.MessageCreateParamsNonStreaming;
+
+  const msg = (text: string, o: { stop?: string; inTok?: number; outTok?: number } = {}) =>
+    ({
+      id: 'm',
+      type: 'message',
+      role: 'assistant',
+      model: 'stub',
+      stop_reason: o.stop ?? 'end_turn',
+      content: [{ type: 'text', text }],
+      usage: { input_tokens: o.inTok ?? 10, output_tokens: o.outTok ?? 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, server_tool_use: null },
+    }) as unknown as Msg;
+  const stub = (answers: Msg[]) => {
+    const calls: Params[] = [];
+    const create = async (p: Params) => {
+      calls.push(structuredClone(p));
+      return answers[Math.min(calls.length - 1, answers.length - 1)]!;
+    };
+    return { calls, create };
+  };
+  const schema = z.object({ x: z.number() });
+  const base = { model: 'claude-sonnet-5-5', system: 'sys', user: 'hello', schema };
+
+  const a = stub([msg('{"x":1}')]);
+  const ra = await callStructured({ ...base, create: a.create });
+  check('llm: valid json first try', a.calls.length === 1 && ra.ok && ra.data.x === 1, ra);
+
+  const b = stub([msg('{"x":"no"}', { inTok: 10, outTok: 5 }), msg('{"x":2}', { inTok: 20, outTok: 7 })]);
+  const rb = await callStructured({ ...base, create: b.create });
+  const last = b.calls[1]?.messages.at(-1);
+  check(
+    'llm: invalid json retried once with errors',
+    b.calls.length === 2 && rb.ok && rb.data.x === 2 && last?.role === 'user' && JSON.stringify(last.content).includes('failed validation') && rb.usage.inputTokens === 30 && rb.usage.outputTokens === 12,
+    { n: b.calls.length, rb },
+  );
+
+  const c = stub([msg('{"x":"no"}')]);
+  const rc = await callStructured({ ...base, create: c.create });
+  check('llm: still invalid -> invalid_output', c.calls.length === 2 && !rc.ok && rc.error === 'invalid_output', rc);
+
+  const d2 = stub([msg('', { stop: 'refusal' })]);
+  const rd = await callStructured({ ...base, create: d2.create });
+  check('llm: refusal not parsed', d2.calls.length === 1 && !rd.ok && rd.error === 'refusal' && rd.retryable === false, rd);
+
+  const e = stub([msg('{"x":1}')]);
+  await callStructured({ ...base, cacheableBlocks: ['ctx1', 'ctx2'], create: e.create });
+  const sys = e.calls[0]?.system as Array<{ text: string; cache_control?: { type: string } }>;
+  check(
+    'llm: cache_control on last cacheable block',
+    Array.isArray(sys) && sys.length === 3 && sys.at(-1)?.cache_control?.type === 'ephemeral' && !JSON.stringify(sys).includes('hello'),
+    sys,
+  );
+
+  const f = stub([msg('{"x":1}')]);
+  await callStructured({ ...base, model: 'claude-haiku-5-5', create: f.create });
+  const g = stub([msg('{"x":1}')]);
+  await callStructured({ ...base, create: g.create });
+  check(
+    'llm: haiku has no fallbacks',
+    !('fallbacks' in (f.calls[0] ?? {})) && (g.calls[0] as unknown as { fallbacks?: string }).fallbacks === 'default',
+  );
+
+  const total = costUsd('claude-sonnet-5-5', { inputTokens: 1e6, outputTokens: 1e5, cacheReadTokens: 1e6, cacheWriteTokens: 0, webSearchUses: 3 });
+  check('llm: cost', Math.abs(total - (2 + 1 + 0.1 + 0.03)) < 1e-9, total);
+  check('llm: cost cache write 1.25x + unknown model as sonnet', costUsd('mystery', { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 1e6, webSearchUses: 0 }) === 2.5);
+}
+
 async function main() {
   const { AgentSettingsSchema } = await import('../src/lib/ai-teammates/core/settings');
   const c = await import('../src/lib/ai-teammates/core/constants');
@@ -47,6 +119,8 @@ async function main() {
   check('model defaults', c.reasoningModel() === 'claude-sonnet-5-5' && c.fastModel() === 'claude-haiku-5-5');
   process.env.AGENT_MODEL_FAST = 'x-fast';
   check('model env override', c.fastModel() === 'x-fast');
+
+  await sectionLlm();
 
   console.log(`ai-teammates: ${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
