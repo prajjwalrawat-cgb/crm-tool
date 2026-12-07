@@ -51,7 +51,7 @@ async function sectionLlm() {
   const last = b.calls[1]?.messages.at(-1);
   check(
     'llm: invalid json retried once with errors',
-    b.calls.length === 2 && rb.ok && rb.data.x === 2 && last?.role === 'user' && JSON.stringify(last.content).includes('failed validation') && rb.usage.inputTokens === 30 && rb.usage.outputTokens === 12,
+    b.calls.length === 2 && rb.ok && rb.data.x === 2 && last?.role === 'user' && JSON.stringify(last.content).includes('failed validation') && rb.usage.inputTokens === 30 && rb.usage.outputTokens === 12 && b.calls[1]?.messages.at(-2)?.role === 'assistant' && JSON.stringify(b.calls[1]?.messages.at(-2)?.content).includes('no'),
     { n: b.calls.length, rb },
   );
 
@@ -84,6 +84,19 @@ async function sectionLlm() {
   const total = costUsd('claude-sonnet-5-5', { inputTokens: 1e6, outputTokens: 1e5, cacheReadTokens: 1e6, cacheWriteTokens: 0, webSearchUses: 3 });
   check('llm: cost', Math.abs(total - (2 + 1 + 0.1 + 0.03)) < 1e-9, total);
   check('llm: cost cache write 1.25x + unknown model as sonnet', costUsd('mystery', { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 1e6, webSearchUses: 0 }) === 2.5);
+  const h1 = { inputTokens: 1e6, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, webSearchUses: 0 };
+  check('llm: dated haiku id prices as haiku', costUsd('claude-haiku-5-5-20261201', h1) === 0.1, costUsd('claude-haiku-5-5-20261201', h1));
+  const ms = (model: string, text: string) => ({ ...msg(text, { inTok: 1e6, outTok: 0 }), model }) as unknown as Msg;
+  const hh = stub([ms('claude-sonnet-5-5', '{"x":1}')]);
+  const rh = await callStructured({ ...base, model: 'claude-haiku-5-5', create: hh.create });
+  check('llm: priced by requested model, not response model', rh.ok && rh.usage.costUsd === 0.1 && rh.usage.model === 'claude-sonnet-5-5', rh.usage);
+
+  const pz = stub([msg('', { stop: 'pause_turn' })]);
+  const rpz = await callStructured({ ...base, create: pz.create });
+  check('llm: pause_turn retryable, no correction call', pz.calls.length === 1 && !rpz.ok && rpz.error === 'api_error' && rpz.retryable === true && rpz.message === 'pause_turn', rpz);
+  const cw = stub([msg('{"x":1}', { stop: 'model_context_window_exceeded' })]);
+  const rcw = await callStructured({ ...base, create: cw.create });
+  check('llm: context window exceeded not parsed', cw.calls.length === 1 && !rcw.ok && rcw.error === 'max_tokens' && rcw.retryable === false, rcw);
 }
 
 async function main() {

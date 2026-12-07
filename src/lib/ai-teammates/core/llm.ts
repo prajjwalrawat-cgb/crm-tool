@@ -70,9 +70,10 @@ export async function callStructured<T>(args: {
   const messages: Anthropic.MessageParam[] = [{ role: 'user', content: args.user }];
 
   const counts = zeroCounts();
-  let model = args.model;
+  let model = args.model; // reported label only
+  let cost = 0; // each call priced by the requested model
   const t0 = Date.now();
-  const usage = (): LlmUsage => ({ model, ...counts, latencyMs: Date.now() - t0, costUsd: costUsd(model, counts) });
+  const usage = (): LlmUsage => ({ model, ...counts, latencyMs: Date.now() - t0, costUsd: Math.round(cost * 1e6) / 1e6 });
   const fail = (error: 'refusal' | 'max_tokens' | 'invalid_output' | 'api_error', retryable: boolean, message: string): StructuredResult<T> => ({
     ok: false,
     error,
@@ -106,12 +107,21 @@ export async function callStructured<T>(args: {
       return fail('api_error', retryable, err instanceof Error ? err.message : 'Claude call failed');
     }
     raw = res;
+    const before = { ...counts };
     addUsage(counts, res);
+    cost += costUsd(args.model, {
+      inputTokens: counts.inputTokens - before.inputTokens,
+      outputTokens: counts.outputTokens - before.outputTokens,
+      cacheReadTokens: counts.cacheReadTokens - before.cacheReadTokens,
+      cacheWriteTokens: counts.cacheWriteTokens - before.cacheWriteTokens,
+      webSearchUses: counts.webSearchUses - before.webSearchUses,
+    });
     if (res.model) model = res.model;
 
     // stop_reason first: a refused or truncated answer is never parsed.
     if (res.stop_reason === 'refusal') return fail('refusal', false, 'The model declined to answer.');
-    if (res.stop_reason === 'max_tokens') return fail('max_tokens', false, 'The answer was cut off (max_tokens).');
+    if (res.stop_reason === 'pause_turn') return fail('api_error', true, 'pause_turn');
+    if (res.stop_reason === 'max_tokens' || (res.stop_reason as string) === 'model_context_window_exceeded') return fail('max_tokens', false, 'The answer was cut off (max_tokens).');
 
     const text = answerText(res.content ?? []);
     let problem: string;

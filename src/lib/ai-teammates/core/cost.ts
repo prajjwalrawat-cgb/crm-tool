@@ -16,9 +16,19 @@ export type CostUsage = {
   webSearchUses: number;
 };
 
+/** Exact id, else the longest known id that is a prefix (dated ids), else Sonnet. */
+function priceFor(model: string) {
+  const exact = MODEL_PRICES[model];
+  if (exact) return exact;
+  const key = Object.keys(MODEL_PRICES)
+    .filter((k) => model.startsWith(k))
+    .sort((a, b) => b.length - a.length)[0];
+  return MODEL_PRICES[key ?? 'claude-sonnet-5-5']!;
+}
+
 /** USD for one call, rounded to 6 decimals. Unknown models are priced as Sonnet. */
 export function costUsd(model: string, u: CostUsage): number {
-  const p = MODEL_PRICES[model] ?? MODEL_PRICES['claude-sonnet-5-5']!;
+  const p = priceFor(model);
   const usd =
     (u.inputTokens * p.in + u.outputTokens * p.out + u.cacheReadTokens * p.cacheRead + u.cacheWriteTokens * p.in * 1.25) / 1e6 +
     u.webSearchUses * WEB_SEARCH_USD_PER_USE;
