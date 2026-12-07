@@ -263,8 +263,8 @@ async function sectionFetch() {
     // 1. robots wildcard matcher is linear
     const evil = '/*a*a*a*a*a*a*a*a*a*a*a*a*b';
     const path = '/about' + 'a'.repeat(5000);
-    let res: boolean = true;
-    const ms = await timed(() => { res = pathMatches(evil, path); });
+    let res = true as boolean;
+    const ms = await timed(() => { res = pathMatches(evil, path) as boolean; });
     check('robots wildcard matcher linear and correct', ms < 50 && res === false, { ms, res });
     check('pathMatches semantics', pathMatches('/a*c', '/abbc') && !pathMatches('/a*c$', '/abbcd') && pathMatches('/a*c$', '/abbc') && pathMatches('/x', '/xy') && !pathMatches('/x$', '/xy') && pathMatches('/*.pdf$', '/a/b.pdf') && !pathMatches('/y', '/x'));
     // 2. hostile html
