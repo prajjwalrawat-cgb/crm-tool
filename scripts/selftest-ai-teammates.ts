@@ -99,6 +99,25 @@ async function sectionLlm() {
   check('llm: context window exceeded not parsed', cw.calls.length === 1 && !rcw.ok && rcw.error === 'max_tokens' && rcw.retryable === false, rcw);
 }
 
+async function sectionPrompts() {
+  const { contentHash, idempotencyKey } = await import('../src/lib/ai-teammates/core/runs');
+  const { loadPrompt } = await import('../src/lib/ai-teammates/core/prompts');
+  const h1 = contentHash([{ b: 1, a: 2 }, 'x']);
+  const h2 = contentHash([{ a: 2, b: 1 }, 'x']);
+  check('contentHash stable', h1 === h2 && /^[0-9a-f]{16}$/.test(h1) && contentHash([{ a: 3 }]) !== h1, { h1, h2 });
+  check('idempotencyKey format', idempotencyKey('vedaa', 'research', 'e1', 'h') === 'vedaa:research:e1:h');
+  const p = loadPrompt('vedaa/prompts/research.md');
+  check('loadPrompt version', /^vedaa-research@\d+$/.test(p.version) && p.text.length > 0 && !p.text.includes('version:'), p);
+  check('loadPrompt cached', loadPrompt('vedaa/prompts/research.md') === p);
+  let threw = false;
+  try {
+    loadPrompt('vedaa/prompts/does-not-exist.md');
+  } catch {
+    threw = true;
+  }
+  check('loadPrompt missing file throws', threw);
+}
+
 async function main() {
   const { AgentSettingsSchema } = await import('../src/lib/ai-teammates/core/settings');
   const c = await import('../src/lib/ai-teammates/core/constants');
@@ -134,6 +153,8 @@ async function main() {
   check('model env override', c.fastModel() === 'x-fast');
 
   await sectionLlm();
+
+  await sectionPrompts();
 
   console.log(`ai-teammates: ${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);

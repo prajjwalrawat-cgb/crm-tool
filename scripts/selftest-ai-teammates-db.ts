@@ -198,6 +198,62 @@ async function sectionCost(ctx: Ctx) {
   else process.env.AGENT_DAILY_COST_CAP_USD = prevCap;
 }
 
+async function sectionRuns(ctx: Ctx) {
+  const { A, B, db, inTenant, s } = ctx;
+  const { runWithSystemContext } = await import('../src/lib/db-context');
+  const { claimRun, finishRun, idempotencyKey } = await import('../src/lib/ai-teammates/core/runs');
+  const stamp = Date.now();
+  const entityId = '00000000-0000-4000-8000-000000000001';
+  const args = (tenantId: string, key: string) => ({
+    tenantId, agent: 'vedaa' as const, skill: 'research' as const, trigger: 'manual' as const, entityType: 'prospect', entityId, key,
+  });
+  const inT = <T>(t: string, fn: () => Promise<T>) => runWithSystemContext(t, fn);
+
+  const k1 = idempotencyKey('vedaa', 'research', entityId, `c1-${stamp}`);
+  const [r1, r2] = await Promise.all([inT(A, () => claimRun(args(A, k1))), inT(A, () => claimRun(args(A, k1)))]);
+  const wins = [r1, r2].filter((r) => r.claimed);
+  check('runs: same idempotency key claims once', wins.length === 1 && r1.runId === r2.runId, { r1, r2 });
+  const loser = [r1, r2].find((r) => !r.claimed);
+  check('runs: loser sees running status', loser !== undefined && !loser.claimed && loser.status === 'running', loser);
+
+  const kOther = await inT(B, () => claimRun(args(B, k1)));
+  check('runs: same key in another tenant claims independently', kOther.claimed === true, kOther);
+
+  const k2 = idempotencyKey('vedaa', 'research', entityId, `c2-${stamp}`);
+  const f1 = await inT(A, () => claimRun(args(A, k2)));
+  if (!f1.claimed) throw new Error('setup claim failed');
+  await inT(A, () => finishRun(A, f1.runId, { status: 'failed', error: 'boom' }));
+  const f2 = await inT(A, () => claimRun(args(A, k2)));
+  check('runs: failed run can be re-claimed', f2.claimed && f2.runId === f1.runId, f2);
+  const [reRow] = await inTenant<Array<typeof s.agentRuns.$inferSelect>>(A, (tx) => tx.select().from(s.agentRuns).where(sql`id = ${f1.runId}`));
+  check('runs: re-claim resets to running', reRow?.status === 'running' && reRow.finishedAt === null && reRow.error === null, reRow);
+
+  const k3 = idempotencyKey('vedaa', 'research', entityId, `c3-${stamp}`);
+  const g1 = await inT(A, () => claimRun(args(A, k3)));
+  if (!g1.claimed) throw new Error('setup claim failed');
+  const usage = { model: 'claude-sonnet-5-5', inputTokens: 100, outputTokens: 50, cacheReadTokens: 10, cacheWriteTokens: 0, webSearchUses: 2, latencyMs: 1234, costUsd: 0.0123 };
+  await inT(A, () => finishRun(A, g1.runId, { status: 'succeeded', usage, promptVersion: 'vedaa-research@1' }));
+  const g2 = await inT(A, () => claimRun(args(A, k3)));
+  check('runs: succeeded run is not re-claimed', !g2.claimed && g2.runId === g1.runId && g2.status === 'succeeded', g2);
+  const [row] = await inTenant<Array<typeof s.agentRuns.$inferSelect>>(A, (tx) => tx.select().from(s.agentRuns).where(sql`id = ${g1.runId}`));
+  check(
+    'runs: finishRun writes usage',
+    row?.status === 'succeeded' && row.model === 'claude-sonnet-5-5' && row.inputTokens === 100 && row.outputTokens === 50 && row.cacheReadTokens === 10 &&
+      row.webSearchUses === 2 && Number(row.costUsd) === 0.0123 && row.latencyMs === 1234 && row.promptVersion === 'vedaa-research@1' && row.finishedAt !== null,
+    row,
+  );
+  const inv = (await db.execute(sql`SELECT kind, status, metadata FROM ai_invocations WHERE tenant_id = ${A} AND metadata->>'agentRunId' = ${g1.runId}`)) as unknown as Array<{ kind: string; status: string; metadata: Record<string, unknown> }>;
+  check('runs: finishRun records an agent invocation', inv.length === 1 && inv[0]!.kind === 'agent' && inv[0]!.status === 'success' && inv[0]!.metadata.skill === 'research', inv);
+
+  const k4 = idempotencyKey('vedaa', 'research', entityId, `c4-${stamp}`);
+  const h1 = await inT(A, () => claimRun(args(A, k4)));
+  if (!h1.claimed) throw new Error('setup claim failed');
+  await inT(A, () => finishRun(A, h1.runId, { status: 'skipped', skipReason: 'cap' }));
+  const inv2 = (await db.execute(sql`SELECT 1 FROM ai_invocations WHERE tenant_id = ${A} AND metadata->>'agentRunId' = ${h1.runId}`)) as unknown as unknown[];
+  const [skRow] = await inTenant<Array<typeof s.agentRuns.$inferSelect>>(A, (tx) => tx.select().from(s.agentRuns).where(sql`id = ${h1.runId}`));
+  check('runs: skipped without usage records no invocation', inv2.length === 0 && skRow?.status === 'skipped' && skRow.skipReason === 'cap', { inv2, skRow });
+}
+
 async function main() {
   const { db, client } = await import('../src/db/index');
   const s = await import('../src/db/schema');
@@ -216,6 +272,7 @@ async function main() {
     await sectionSchema(ctx);
     await sectionSettings(ctx);
     await sectionCost(ctx);
+    await sectionRuns(ctx);
   } catch (err) {
     check('selftest crashed', false, String(err));
   } finally {
