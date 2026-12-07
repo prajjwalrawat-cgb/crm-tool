@@ -118,6 +118,19 @@ async function sectionPrompts() {
   check('loadPrompt missing file throws', threw);
 }
 
+async function sectionBudget() {
+  const { fitToBudget } = await import('../src/lib/ai-teammates/core/context-builder');
+  const mk = (i: number) => ({ eventId: `note:${i}`, type: 'note' as const, at: new Date(2026, 0, 20 - i).toISOString(), text: 'x'.repeat(1000) });
+  const events = Array.from({ length: 10 }, (_, i) => mk(i));
+  const r = fitToBudget(events, 1000);
+  check('fitToBudget keeps newest', r.events.length === 4 && r.truncated && r.events[0]!.eventId === 'note:0' && r.events[3]!.eventId === 'note:3', { n: r.events.length, t: r.truncated });
+  check('fitToBudget no truncation when it fits', !fitToBudget(events, 100000).truncated && fitToBudget(events, 100000).events.length === 10);
+  const call = { eventId: 'call:1', type: 'call' as const, at: '2026-01-01T00:00:00.000Z', text: `Summary: short
+[transcript] ${'t'.repeat(4000)}` };
+  const c = fitToBudget([call], 100);
+  check('fitToBudget cuts call transcript, keeps summary', c.events.length === 1 && c.events[0]!.text === 'Summary: short' && !c.truncated, c);
+}
+
 async function sectionFetch() {
   const { WebsiteFetchProvider, htmlToText, pathMatches } = await import('../src/lib/ai-teammates/core/tools/website-fetch');
   const pub = async () => ['93.184.216.34'];
@@ -476,6 +489,8 @@ async function main() {
   await sectionPii();
 
   await sectionFetch();
+
+  await sectionBudget();
 
   console.log(`ai-teammates: ${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);

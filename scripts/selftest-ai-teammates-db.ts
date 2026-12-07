@@ -254,6 +254,59 @@ async function sectionRuns(ctx: Ctx) {
   check('runs: skipped without usage records no invocation', inv2.length === 0 && skRow?.status === 'skipped' && skRow.skipReason === 'cap', { inv2, skRow });
 }
 
+async function sectionContext(ctx: Ctx) {
+  const { A, B, inTenant, s } = ctx;
+  const { runWithSystemContext } = await import('../src/lib/db-context');
+  const { buildContext } = await import('../src/lib/ai-teammates/core/context-builder');
+  const mkDeal = async (t: string, name: string) =>
+    (await inTenant<Array<{ id: string }>>(t, (tx) => tx.insert(s.deals).values({ tenantId: t, name } as never).returning()))[0]!;
+  const dB = await mkDeal(B, 'B secret deal');
+  await inTenant(B, (tx) => tx.insert(s.notes).values({ tenantId: B, body: 'b note', authorUserId: 'u', entityType: 'deal', entityId: dB.id }));
+  const r1 = await runWithSystemContext(A, () => buildContext(A, { type: 'deal', id: dB.id }));
+  check('context: tenant A cannot read tenant B timeline', r1.events.length === 0, r1);
+  const r2 = await runWithSystemContext(A, () => buildContext(B, { type: 'deal', id: dB.id }));
+  check('context: tenantId B under A context returns 0 (RLS)', r2.events.length === 0, r2);
+
+  const dA = await mkDeal(A, 'A deal');
+  const t0 = Date.now();
+  const at = (ms: number) => new Date(t0 + ms).toISOString();
+  const [call] = await inTenant<Array<{ id: string }>>(A, (tx) =>
+    tx
+      .insert(s.calls)
+      .values({
+        tenantId: A, provider: 'exotel', providerCallId: `ctx-${t0}`, direction: 'outbound', leadId: dA.id,
+        fromNumber: '+910000000001', toNumber: '+910000000002', status: 'completed',
+        startedAt: new Date(t0 + 1000), aiSummary: { summary: 'Asked for pricing' }, transcript: 'rep: hi',
+      } as never)
+      .returning(),
+  );
+  const [note] = await inTenant<Array<{ id: string }>>(A, (tx) =>
+    tx.insert(s.notes).values({ tenantId: A, body: 'Follow up Friday', authorUserId: 'u', entityType: 'deal', entityId: dA.id, createdAt: new Date(t0 + 5000) }).returning(),
+  );
+  const rA = await runWithSystemContext(A, () => buildContext(A, { type: 'deal', id: dA.id }));
+  const ids = rA.events.map((e) => e.eventId);
+  const iNote = ids.indexOf(`note:${note!.id}`);
+  const iCall = ids.indexOf(`call:${call!.id}`);
+  const ats = rA.events.map((e) => e.at);
+  check('context: deal context has event ids and order', iNote >= 0 && iCall >= 0 && iNote < iCall && ids.some((x) => x.startsWith('deal:')) && ats.every((x, i) => i === 0 || ats[i - 1]! >= x), { ids, ats, at: at(0) });
+  const callEv = rA.events.find((e) => e.eventId === `call:${call!.id}`);
+  check('context: call text has summary and no phone numbers', !!callEv && callEv.text.includes('Asked for pricing') && !callEv.text.includes('+91'), callEv);
+  const [co] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.companies).values({ tenantId: A, name: 'Ctx Co' } as never).returning());
+  const [dC] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.deals).values({ tenantId: A, name: 'Co deal', companyId: co!.id } as never).returning());
+  const [ct] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.contacts).values({ tenantId: A, firstName: 'Ann', lastName: 'Lee', companyId: co!.id } as never).returning());
+  await inTenant(A, (tx) => tx.insert(s.notes).values({ tenantId: A, body: 'co deal note', authorUserId: 'u', entityType: 'deal', entityId: dC!.id }));
+  const rCo = await runWithSystemContext(A, () => buildContext(A, { type: 'company', id: co!.id }));
+  check('context: company context includes its deals events', rCo.events.some((e) => e.eventId === `deal:${dC!.id}`) && rCo.events.some((e) => e.type === 'note'), rCo.events.map((e) => e.eventId));
+  const rCt = await runWithSystemContext(A, () => buildContext(A, { type: 'contact', id: ct!.id }));
+  check('context: contact context runs', Array.isArray(rCt.events), rCt);
+  const [pr] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.prospects).values({ tenantId: A, companyName: 'Pros Ltd', sourceTag: 'test', notes: 'warm' } as never).returning());
+  await inTenant(A, (tx) => tx.insert(s.prospectStageHistory).values({ tenantId: A, prospectId: pr!.id, toStage: 'dump', changedBy: 'u' } as never));
+  const rPr = await runWithSystemContext(A, () => buildContext(A, { type: 'prospect', id: pr!.id }));
+  check('context: prospect has row and stage history', rPr.events.some((e) => e.type === 'prospect') && rPr.events.some((e) => e.type === 'stage_change'), rPr);
+  const tiny = await runWithSystemContext(A, () => buildContext(A, { type: 'deal', id: dA.id }, { tokenBudget: 5 }));
+  check('context: tiny budget truncates', tiny.truncated, tiny);
+}
+
 async function main() {
   const { db, client } = await import('../src/db/index');
   const s = await import('../src/db/schema');
@@ -273,6 +326,7 @@ async function main() {
     await sectionSettings(ctx);
     await sectionCost(ctx);
     await sectionRuns(ctx);
+    await sectionContext(ctx);
   } catch (err) {
     check('selftest crashed', false, String(err));
   } finally {
