@@ -448,6 +448,26 @@ async function sectionPii() {
   check('empty companyName -> no call', r8.sources.length === 0 && s8.calls.length === 0);
 }
 
+async function sectionGuardrails() {
+  const g = await import('../src/lib/ai-teammates/core/guardrails');
+  const r = g.keepSourced(
+    [{ source_url: 'https://a.com/x' }, { source_url: null }, { source_url: 'https://evil.com' }],
+    new Set([g.normaliseUrl('https://a.com/x')]),
+  );
+  check('guardrails: unsourced signal stripped', r.kept.length === 1 && r.dropped === 2, r);
+  check(
+    'guardrails: url normalisation matches',
+    g.keepSourced([{ source_url: 'https://A.com/x/?utm_source=z#top' }], new Set([g.normaliseUrl('https://a.com/x')])).kept.length === 1,
+  );
+  check('guardrails: http equals https', g.normaliseUrl('http://a.com/') === g.normaliseUrl('https://A.com'));
+  check('guardrails: normalise keeps non-utm params, bad url lowercased', g.normaliseUrl('https://a.com/x?id=1&utm_z=2') === 'https://a.com/x?id=1' && g.normaliseUrl(' Not A URL ') === 'not a url');
+  check('guardrails: banned claim is a hard fail', g.bannedClaimHit('We are ISO 27001 certified', [{ offerKey: 'o', approved: [], banned: ['iso 27001'] }]) === 'iso 27001');
+  check('guardrails: no banned claim', g.bannedClaimHit('hello', [{ offerKey: 'o', approved: [], banned: ['iso 27001'] }]) === null);
+  const w = (n: number) => Array.from({ length: n }, () => 'w').join(' ');
+  check('guardrails: length limits hold', !g.withinLimit('outreach', w(121)) && g.withinLimit('outreach', w(120)) && !g.withinLimit('whatsapp', w(61)));
+  check('guardrails: wordCount ignores blanks', g.wordCount('  a  b\n c ') === 3 && g.wordCount('') === 0);
+}
+
 async function main() {
   const { AgentSettingsSchema } = await import('../src/lib/ai-teammates/core/settings');
   const c = await import('../src/lib/ai-teammates/core/constants');
@@ -491,6 +511,8 @@ async function main() {
   await sectionFetch();
 
   await sectionBudget();
+
+  await sectionGuardrails();
 
   console.log(`ai-teammates: ${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);

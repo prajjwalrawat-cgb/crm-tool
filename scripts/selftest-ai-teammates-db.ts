@@ -307,6 +307,42 @@ async function sectionContext(ctx: Ctx) {
   check('context: tiny budget truncates', tiny.truncated, tiny);
 }
 
+async function sectionGuardrails(ctx: Ctx) {
+  const { A, inTenant, s } = ctx;
+  const { runWithSystemContext } = await import('../src/lib/db-context');
+  const { hookReusedRecently } = await import('../src/lib/ai-teammates/core/guardrails');
+  const [co] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.companies).values({ tenantId: A, name: 'Hook Co' } as never).returning());
+  const mk = async (first: string) => (await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.contacts).values({ tenantId: A, firstName: first, lastName: 'H', companyId: co!.id } as never).returning()))[0]!.id;
+  const X = await mk('X');
+  const Y = await mk('Y');
+  const seed = (days: number, hook: string) =>
+    inTenant(A, (tx) =>
+      tx.insert(s.aiSuggestions).values({
+        tenantId: A,
+        entityType: 'contact',
+        entityId: X,
+        targetEntityType: 'contact',
+        targetEntityId: X,
+        suggestionType: 'email_draft',
+        sourceType: 'agent',
+        sourceId: `guard-${days}-${Math.random()}`,
+        confidence: 0.5,
+        model: 'stub',
+        agentKey: 'diyaa',
+        payload: { companyId: co!.id, contactId: X, hook },
+        createdAt: new Date(Date.now() - days * 86400000),
+      } as never),
+    );
+  await seed(1, 'new Pune plant');
+  const call = (contact: string, hook: string) => runWithSystemContext(A, () => hookReusedRecently(A, co!.id, contact, hook));
+  check('guardrails: hook reused within 30 days', (await call(Y, ' New Pune plant ')) === true);
+  check('guardrails: same contact is not a reuse', (await call(X, 'new Pune plant')) === false);
+  check('guardrails: blank hook is false', (await call(Y, '  ')) === false);
+  await inTenant(A, (tx) => tx.execute(sql`DELETE FROM ai_suggestions WHERE tenant_id = ${A} AND suggestion_type = 'email_draft'`));
+  await seed(31, 'new Pune plant');
+  check('guardrails: 31 days old is not reuse', (await call(Y, 'new Pune plant')) === false);
+}
+
 async function main() {
   const { db, client } = await import('../src/db/index');
   const s = await import('../src/db/schema');
@@ -327,6 +363,7 @@ async function main() {
     await sectionCost(ctx);
     await sectionRuns(ctx);
     await sectionContext(ctx);
+    await sectionGuardrails(ctx);
   } catch (err) {
     check('selftest crashed', false, String(err));
   } finally {

@@ -1,0 +1,91 @@
+import 'server-only';
+
+import { sql } from 'drizzle-orm';
+
+import { tenantTransaction } from '@/lib/db-context';
+
+/**
+ * Rule-based guardrails for agent output: sourced claims only, banned claims, word limits and
+ * hook reuse across contacts at one company. No model calls here.
+ */
+
+export type OfferClaims = { offerKey: string; approved: string[]; banned: string[] };
+
+/** Lowercase scheme/host, drop hash and utm_* params, drop one trailing slash, http == https. */
+export function normaliseUrl(u: string): string {
+  const raw = (u ?? '').trim();
+  try {
+    const url = new URL(raw);
+    url.hash = '';
+    for (const key of [...url.searchParams.keys()]) {
+      if (key.toLowerCase().startsWith('utm_')) url.searchParams.delete(key);
+    }
+    let path = url.pathname;
+    if (path.length > 1 && path.endsWith('/')) path = path.slice(0, -1);
+    const search = url.searchParams.toString();
+    return `https://${url.host.toLowerCase()}${path}${search ? `?${search}` : ''}`;
+  } catch {
+    return raw.toLowerCase();
+  }
+}
+
+/** Keep only items whose source_url is in the allowed set (both sides normalised). */
+export function keepSourced<T extends { source_url?: string | null }>(
+  items: T[],
+  allowedUrls: Set<string>,
+): { kept: T[]; dropped: number } {
+  const allowed = new Set([...allowedUrls].map(normaliseUrl));
+  const kept: T[] = [];
+  for (const item of items) {
+    const url = item.source_url;
+    if (url && url.trim() && allowed.has(normaliseUrl(url))) kept.push(item);
+  }
+  return { kept, dropped: items.length - kept.length };
+}
+
+/** First banned phrase found (case-insensitive substring), else null. */
+export function bannedClaimHit(text: string, offers: OfferClaims[]): string | null {
+  const hay = text.toLowerCase();
+  for (const offer of offers) {
+    for (const phrase of offer.banned) {
+      const p = phrase.trim().toLowerCase();
+      if (p && hay.includes(p)) return p;
+    }
+  }
+  return null;
+}
+
+export function wordCount(text: string): number {
+  return text.split(/\s+/).filter(Boolean).length;
+}
+
+export const WORD_LIMITS = { outreach: 120, followup: 150, reply: 150, whatsapp: 60 } as const;
+
+export function withinLimit(kind: keyof typeof WORD_LIMITS, text: string): boolean {
+  return wordCount(text) <= WORD_LIMITS[kind];
+}
+
+/** True if another contact at the same company got a draft with this hook in the last N days. */
+export async function hookReusedRecently(
+  tenantId: string,
+  companyId: string,
+  contactId: string,
+  hook: string,
+  days = 30,
+): Promise<boolean> {
+  const h = (hook ?? '').trim().toLowerCase();
+  if (!h) return false;
+  return tenantTransaction(async (tx) => {
+    const rows = (await tx.execute(sql`
+      SELECT 1 FROM ai_suggestions
+      WHERE tenant_id = ${tenantId}
+        AND suggestion_type IN ('email_draft', 'whatsapp_draft')
+        AND payload->>'companyId' = ${companyId}
+        AND payload->>'contactId' <> ${contactId}
+        AND lower(trim(payload->>'hook')) = ${h}
+        AND created_at > now() - make_interval(days => ${days})
+      LIMIT 1
+    `)) as unknown as unknown[];
+    return rows.length > 0;
+  });
+}
