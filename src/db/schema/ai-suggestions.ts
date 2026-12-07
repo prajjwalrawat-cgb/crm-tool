@@ -73,7 +73,8 @@ export const aiSuggestions = pgTable(
     /** Null for non-field_update suggestion types (CHECK ai_suggestions_field_update_has_field). */
     field: text('field').$type<SuggestionField>(),
     currentValueAtSuggestion: jsonb('current_value_at_suggestion').$type<SuggestionValue>(),
-    suggestedValue: jsonb('suggested_value').$type<SuggestionValue>().notNull(),
+    /** Null for non-field_update types (CHECK ai_suggestions_field_update_has_field). */
+    suggestedValue: jsonb('suggested_value').$type<SuggestionValue>(),
     evidenceQuote: text('evidence_quote'),
     sourceType: text('source_type').$type<SuggestionSourceType>().notNull(),
     sourceId: text('source_id').notNull(),

@@ -459,9 +459,10 @@ function scopeSql(scope: SuggestionScope) {
 }
 
 /** The legacy field_update shape: field and evidenceQuote are non-null here (agent draft rows are not read by this pipeline). */
-export type SuggestionRow = Omit<AiSuggestion, 'field' | 'evidenceQuote'> & {
+export type SuggestionRow = Omit<AiSuggestion, 'field' | 'evidenceQuote' | 'suggestedValue'> & {
   field: SuggestionField;
   evidenceQuote: string;
+  suggestedValue: SuggestionValue;
   ownerId: string | null;
   dealId: string | null;
   entityName: string | null;

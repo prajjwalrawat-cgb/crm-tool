@@ -104,10 +104,19 @@ async function sectionSchema(ctx: Ctx) {
 
   const draft = await throws(() =>
     inTenant(A, (tx) =>
-      tx.insert(s.aiSuggestions).values({ ...base, sourceId: 'src2', suggestionType: 'email_draft', suggestedValue: '(see payload)', field: null, evidenceQuote: null }),
+      tx.insert(s.aiSuggestions).values({ ...base, sourceId: 'src2', suggestionType: 'email_draft', suggestedValue: null, field: null, evidenceQuote: null }),
     ),
   );
-  check('schema: email_draft row allows null field', !draft);
+  check('schema: email_draft allows null field', !draft);
+  check('schema: email_draft allows null suggested_value', !draft);
+  check(
+    'schema: field_update null suggested_value violates CHECK',
+    await throws(() =>
+      inTenant(A, (tx) =>
+        tx.insert(s.aiSuggestions).values({ ...base, sourceId: 'src4', field: 'stage', evidenceQuote: 'q', suggestedValue: null }),
+      ),
+    ),
+  );
   check(
     'schema: field_update with null field violates CHECK',
     await throws(() =>

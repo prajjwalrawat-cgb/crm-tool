@@ -128,6 +128,8 @@ ALTER TABLE "ai_suggestions" ALTER COLUMN "field" DROP NOT NULL;
 --> statement-breakpoint
 ALTER TABLE "ai_suggestions" ALTER COLUMN "evidence_quote" DROP NOT NULL;
 --> statement-breakpoint
+ALTER TABLE "ai_suggestions" ALTER COLUMN "suggested_value" DROP NOT NULL;
+--> statement-breakpoint
 -- Widened CHECKs: always DROP IF EXISTS + ADD so the final value lists are authoritative.
 ALTER TABLE "ai_suggestions" DROP CONSTRAINT IF EXISTS "ai_suggestions_entity_type_check";
 --> statement-breakpoint
@@ -160,6 +162,6 @@ ALTER TABLE "ai_suggestions" ADD CONSTRAINT "ai_suggestions_review_reason_code_c
 --> statement-breakpoint
 ALTER TABLE "ai_suggestions" DROP CONSTRAINT IF EXISTS "ai_suggestions_field_update_has_field";
 --> statement-breakpoint
-ALTER TABLE "ai_suggestions" ADD CONSTRAINT "ai_suggestions_field_update_has_field" CHECK ("suggestion_type" <> 'field_update' OR ("field" IS NOT NULL AND "evidence_quote" IS NOT NULL));
+ALTER TABLE "ai_suggestions" ADD CONSTRAINT "ai_suggestions_field_update_has_field" CHECK ("suggestion_type" <> 'field_update' OR ("field" IS NOT NULL AND "evidence_quote" IS NOT NULL AND "suggested_value" IS NOT NULL));
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "ai_suggestions_tenant_agent_status_idx" ON "ai_suggestions" ("tenant_id", "agent_key", "status");
