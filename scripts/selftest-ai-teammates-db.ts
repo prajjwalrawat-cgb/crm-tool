@@ -715,6 +715,30 @@ async function sectionInngest(ctx: Ctx) {
   const rEn = await runWithSystemContext(A, () => enrichProspect(A, pS!.id, { create: enrichStub as never }));
   check('inngest: old enrichment yields when vedaa on', rEn.status === 'skipped' && (rEn as { reason?: string }).reason === 'Vedaa handles enrichment for this workspace.' && enrichCalls === 0, rEn);
 
+  // ---- enrichment yields only when Vedaa would take this prospect (trigger-aware)
+  await db.execute(sql`UPDATE organization_settings SET prospect_enrichment_enabled = true, ai_suggestions_enabled = true WHERE tenant_id = ${A}`);
+  await runWithSystemContext(A, () => st.updateAgentSettings(A, 'vedaa', { settings: { triggers: { lead_created: false } } }, 'user-1'));
+  let enrichCalls2 = 0;
+  const enrichStub2 = async () => { enrichCalls2++; return { id: 'm', type: 'message', role: 'assistant', model: 'stub', stop_reason: 'end_turn', content: [{ type: 'text', text: '{}' }], usage: { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, server_tool_use: null } } as unknown as Msg; };
+  await runWithSystemContext(A, () => enrichProspect(A, pS!.id, { create: enrichStub2 as never }));
+  check('inngest: vedaa on but lead_created trigger off -> old enrichment runs', enrichCalls2 === 1, enrichCalls2);
+  sends.length = 0;
+  await wf.vedaaOnProspectCreatedHandler({ event: { data: { tenantId: A, prospectId: pS!.id } }, step });
+  check('inngest: trigger off -> vedaa sends nothing either', sends.length === 0, sends);
+  await runWithSystemContext(A, () => st.updateAgentSettings(A, 'vedaa', { settings: { triggers: { lead_created: true } } }, 'user-1'));
+  const [pS2] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.prospects).values({ tenantId: A, companyName: `PS2 ${stamp}`, sourceTag: 'test' }).returning());
+  const before2 = enrichCalls2;
+  const rY = await runWithSystemContext(A, () => enrichProspect(A, pS2!.id, { create: enrichStub2 as never }));
+  check('inngest: vedaa on and trigger on -> old enrichment yields', rY.status === 'skipped' && enrichCalls2 === before2, rY);
+
+  // ---- lead handler skips a soft-deleted company
+  const cDel = await (async () => (await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.companies).values({ tenantId: A, name: `Deleted ${stamp}` }).returning()))[0]!.id)();
+  await db.execute(sql`UPDATE companies SET deleted_at = now() WHERE id = ${cDel}`);
+  const dDel = await mkDeal(A, `DelCo ${stamp}`, cDel);
+  sends.length = 0;
+  const rDel = await wf.vedaaOnLeadCreatedHandler({ event: { data: { tenantId: A, dealId: dDel, sourceId: null } }, step });
+  check('inngest: lead with soft-deleted company is noop', rDel.status === 'noop' && sends.length === 0, { rDel, sends });
+
   // ---- refresh picks only stale cards of open deals
   const mkCo = async (n: string) => (await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.companies).values({ tenantId: A, name: `${n} ${stamp}` }).returning()))[0]!.id;
   const cStale = await mkCo('Stale');

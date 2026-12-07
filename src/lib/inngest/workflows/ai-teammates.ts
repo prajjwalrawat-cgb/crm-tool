@@ -2,11 +2,10 @@ import { cron } from 'inngest';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 
 import { db } from '@/db';
-import { deals, prospects, tenants } from '@/db/schema';
+import { companies, deals, tenants } from '@/db/schema';
 import { runVedaaResearch, type ResearchDeps } from '@/lib/ai-teammates/vedaa/research';
 import { latestCard } from '@/lib/ai-teammates/vedaa/queries';
-import type { Trigger } from '@/lib/ai-teammates/core/constants';
-import { agentActive, getAgentSettings } from '@/lib/ai-teammates/core/settings';
+import { vedaaProspectDecision, vedaaWants } from '@/lib/ai-teammates/vedaa/gate';
 import { runWithSystemContext, tenantTransaction } from '@/lib/db-context';
 import { incr, runWithTrace } from '@/lib/observability';
 
@@ -74,16 +73,6 @@ export const vedaaResearch = inngest.createFunction(
 
 /* ---------------- prospect created ---------------- */
 
-/**
- * Cheap pre-check before fanning out. Reads the Vedaa row first so a workspace
- * that never turned Vedaa on is not touched (agentActive reads organization
- * settings, which lazily seeds a row).
- */
-async function vedaaWants(tenantId: string, trigger: Trigger) {
-  if (!(await getAgentSettings(tenantId, 'vedaa')).enabled) return { ok: false as const, reason: 'vedaa is turned off' };
-  return agentActive(tenantId, 'vedaa', 'research', trigger);
-}
-
 type Outcome = { status: 'sent' | 'noop'; reason?: string };
 
 export async function vedaaOnProspectCreatedHandler(args: {
@@ -94,17 +83,9 @@ export async function vedaaOnProspectCreatedHandler(args: {
   return await runWithTrace({ origin: 'workflow', name: 'vedaa-on-prospect-created' }, async () =>
     args.step.run('request', async () =>
       runWithSystemContext(tenantId, async (): Promise<Outcome> => {
-        const [p] = await tenantTransaction((tx) =>
-          tx
-            .select({ importId: prospects.importId })
-            .from(prospects)
-            .where(and(eq(prospects.tenantId, tenantId), eq(prospects.id, prospectId), isNull(prospects.deletedAt)))
-            .limit(1),
-        );
-        if (!p) return { status: 'noop', reason: 'prospect gone' };
-        const trigger = p.importId ? 'csv_import' : 'lead_created';
-        const active = await vedaaWants(tenantId, trigger);
-        if (!active.ok) return { status: 'noop', reason: active.reason };
+        const d = await vedaaProspectDecision(tenantId, prospectId);
+        if (!d.take) return { status: 'noop', reason: d.reason };
+        const trigger = d.trigger;
         await sendRequest('ai/vedaa.research_requested', { tenantId, entityType: 'prospect', entityId: prospectId, trigger, requestedBy: null });
         return { status: 'sent' };
       }),
@@ -139,10 +120,18 @@ export async function vedaaOnLeadCreatedHandler(args: {
             .limit(1),
         );
         if (!d?.companyId) return { status: 'noop', reason: 'no company' };
-        const card = await latestCard(tenantId, 'company', d.companyId);
-        if (card && !(card.staleAfter && card.staleAfter.getTime() < Date.now())) return { status: 'noop', reason: 'card is fresh' };
         const active = await vedaaWants(tenantId, 'lead_created');
         if (!active.ok) return { status: 'noop', reason: active.reason };
+        const [co] = await tenantTransaction((tx) =>
+          tx
+            .select({ id: companies.id })
+            .from(companies)
+            .where(and(eq(companies.tenantId, tenantId), eq(companies.id, d.companyId!), isNull(companies.deletedAt)))
+            .limit(1),
+        );
+        if (!co) return { status: 'noop', reason: 'company gone' };
+        const card = await latestCard(tenantId, 'company', d.companyId);
+        if (card && !(card.staleAfter && card.staleAfter.getTime() < Date.now())) return { status: 'noop', reason: 'card is fresh' };
         await sendRequest('ai/vedaa.research_requested', { tenantId, entityType: 'company', entityId: d.companyId, trigger: 'lead_created', requestedBy: null });
         return { status: 'sent' };
       }),
