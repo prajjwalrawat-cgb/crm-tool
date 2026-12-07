@@ -17,6 +17,7 @@ import {
   type ValidEnrichment,
 } from '@/lib/ai/suggestions/validate';
 import { tenantTransaction } from '@/lib/db-context';
+import { agentActive, getAgentSettings } from '@/lib/ai-teammates/core/settings';
 import { captureError } from '@/lib/observability';
 import { isOfferingsEnabled } from '@/lib/offerings/queries';
 import { getOrgSettings } from '@/lib/org-settings/queries';
@@ -259,6 +260,11 @@ const GONE = 'Prospect was promoted or deleted.';
  * claim, so a re-delivered event is skipped; a failed run can be retried.
  */
 export async function enrichProspect(tenantId: string, prospectId: string, deps: EnrichDeps = {}): Promise<RunResult> {
+  // Vedaa's research card supersedes this enrichment when it is on for the workspace.
+  // The Vedaa row is read first so a workspace without Vedaa is not touched (agentActive seeds org settings).
+  if ((await getAgentSettings(tenantId, 'vedaa')).enabled && (await agentActive(tenantId, 'vedaa', 'research')).ok) {
+    return { status: 'skipped', reason: 'Vedaa handles enrichment for this workspace.' };
+  }
   const ps = await getProspectSettings(tenantId);
   if (!ps.enrichmentEnabled) return { status: 'skipped', reason: 'Prospect enrichment is turned off for this workspace.' };
   if (!ps.aiSuggestionsEnabled) return { status: 'skipped', reason: 'AI suggestions are turned off for this workspace.' };

@@ -177,6 +177,8 @@ export type WorkflowEvents = {
     entityType: ResearchEntityType;
     entityId: string;
     trigger: AgentTrigger;
+    /** User who asked (manual runs); null for system triggers. */
+    requestedBy: string | null;
   };
   /** Vedaa stored a new research card; Diyaa's first touch may run. */
   'ai/vedaa.card_ready': {

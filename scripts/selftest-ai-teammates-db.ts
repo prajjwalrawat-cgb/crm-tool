@@ -627,6 +627,133 @@ async function sectionVedaa(ctx: Ctx) {
   else process.env.AGENT_DAILY_COST_CAP_USD = prevCap;
 }
 
+async function sectionInngest(ctx: Ctx) {
+  const { A, B, db, inTenant, s } = ctx;
+  const { runWithSystemContext } = await import('../src/lib/db-context');
+  const st = await import('../src/lib/ai-teammates/core/settings');
+  const wf = await import('../src/lib/inngest/workflows/ai-teammates');
+  const { enrichProspect } = await import('../src/lib/prospects/enrich');
+  type Msg = import('@anthropic-ai/sdk').default.Message;
+  const stamp = Date.now();
+  const prevCap = process.env.AGENT_DAILY_COST_CAP_USD;
+  process.env.AGENT_DAILY_COST_CAP_USD = '5';
+  await db.execute(sql`INSERT INTO organization_settings (tenant_id) VALUES (${A}) ON CONFLICT (tenant_id) DO NOTHING`);
+  await db.execute(sql`UPDATE organization_settings SET ai_enabled = true WHERE tenant_id = ${A}`);
+  await runWithSystemContext(A, () =>
+    st.updateAgentSettings(A, 'vedaa', { enabled: true, settings: { skills: { research: { enabled: true } }, triggers: { manual: true, lead_created: true, csv_import: true, scheduled_refresh: true }, dailyCostCapUsd: 5 } }, 'user-1'),
+  );
+  const sends: Array<{ name: string; data: Record<string, unknown> }> = [];
+  const send = async (name: string, data: Record<string, unknown>) => { sends.push({ name, data }); };
+  const step = { run: <T>(_id: string, fn: () => Promise<T>) => fn(), sleep: async () => {} };
+
+  // ---- duplicate event yields one card
+  const dom = `inng-${stamp}.test`;
+  const [co] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.companies).values({ tenantId: A, name: `Inng Co ${stamp}`, domain: dom }).returning());
+  const coId = co!.id;
+  const cardJson = JSON.stringify({
+    company: { name: 'Inng', domain: dom, summary: 'x', industry: 'Steel', sub_industry: null, size_band: '201-500', hq: 'Pune', locations: ['Pune'] },
+    signals: [{ type: 'news', summary: 'n', date: '2026-11-01', source_url: `https://${dom}/a` }],
+    pain_hypotheses: [], offer_fit: [], icp_score: 50, icp_reasons: ['x'], personalisation_hooks: [],
+    recommended_first_touch: { channel: 'email', angle: 'a' }, field_suggestions: [], open_questions: [], confidence: 0.5,
+  });
+  let calls = 0;
+  const create = async () => {
+    calls++;
+    return { id: 'm', type: 'message', role: 'assistant', model: 'stub', stop_reason: 'end_turn', content: [{ type: 'text', text: cardJson }], usage: { input_tokens: 10, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, server_tool_use: null } } as unknown as Msg;
+  };
+  const providers = [{ id: 'stub', gather: async () => ({ sources: [{ url: `https://${dom}/a`, title: 'a', text: 'We make steel', fetchedAt: new Date().toISOString(), kind: 'website' as const }] }) }];
+  wf.setVedaaDepsForTest({ research: { create, providers, send }, send });
+  const ev = { data: { tenantId: A, entityType: 'company' as const, entityId: coId, trigger: 'manual' as const, requestedBy: null } };
+  await wf.vedaaResearchHandler({ event: ev, step });
+  await wf.vedaaResearchHandler({ event: ev, step });
+  const nCards = (await db.execute(sql`SELECT 1 FROM research_cards WHERE tenant_id = ${A} AND entity_id = ${coId}`)) as unknown as unknown[];
+  check('inngest: duplicate event yields one card', nCards.length === 1 && calls === 1, { n: nCards.length, calls });
+
+  // ---- retryable failure throws
+  const [co2] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.companies).values({ tenantId: A, name: `Inng Down ${stamp}`, domain: `down-${stamp}.test` }).returning());
+  wf.setVedaaDepsForTest({ research: { create, providers: [{ id: 'down', gather: async () => { throw new Error('timeout'); } }], send }, send });
+  let threw = false;
+  try { await wf.vedaaResearchHandler({ event: { data: { ...ev.data, entityId: co2!.id } }, step }); } catch { threw = true; }
+  check('inngest: retryable failure throws inside the step', threw);
+  wf.setVedaaDepsForTest({ research: { create, providers, send }, send });
+
+  // ---- lead without company is noop
+  const mkDeal = async (t: string, name: string, companyId: string | null, stage: string = 'lead') =>
+    (await inTenant<Array<{ id: string }>>(t, (tx) => tx.insert(s.deals).values({ tenantId: t, name, companyId, stage: stage as 'lead' }).returning()))[0]!.id;
+  const dNo = await mkDeal(A, `NoCo ${stamp}`, null);
+  sends.length = 0;
+  const rNo = await wf.vedaaOnLeadCreatedHandler({ event: { data: { tenantId: A, dealId: dNo, sourceId: null } }, step });
+  check('inngest: lead without company is noop', rNo.status === 'noop' && sends.length === 0, { rNo, sends });
+
+  // ---- lead with company: card fresh -> noop; no card -> sends
+  const dFresh = await mkDeal(A, `Fresh ${stamp}`, coId);
+  const rFresh = await wf.vedaaOnLeadCreatedHandler({ event: { data: { tenantId: A, dealId: dFresh, sourceId: null } }, step });
+  check('inngest: lead with fresh card is noop', rFresh.status === 'noop' && sends.length === 0, { rFresh, sends });
+  const dNew = await mkDeal(A, `New ${stamp}`, co2!.id);
+  const rNew = await wf.vedaaOnLeadCreatedHandler({ event: { data: { tenantId: A, dealId: dNew, sourceId: null } }, step });
+  check('inngest: lead with no card requests research', rNew.status === 'sent' && sends.length === 1 && sends[0]!.data.entityId === co2!.id && sends[0]!.data.trigger === 'lead_created' && sends[0]!.data.requestedBy === null, { rNew, sends });
+
+  // ---- prospect created: single vs csv
+  const [pS] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.prospects).values({ tenantId: A, companyName: `PS ${stamp}`, sourceTag: 'test' }).returning());
+  sends.length = 0;
+  await wf.vedaaOnProspectCreatedHandler({ event: { data: { tenantId: A, prospectId: pS!.id } }, step });
+  check('inngest: single prospect -> lead_created trigger', sends.length === 1 && sends[0]!.data.trigger === 'lead_created' && sends[0]!.data.entityType === 'prospect', sends);
+  const [imp] = (await db.execute(sql`INSERT INTO prospect_imports (tenant_id, source_tag, input_kind) VALUES (${A}, 'test', 'csv') RETURNING id`).catch(() => [undefined])) as unknown as Array<{ id: string } | undefined>;
+  if (imp) {
+    const [pI] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.prospects).values({ tenantId: A, companyName: `PI ${stamp}`, sourceTag: 'test', importId: imp.id }).returning());
+    sends.length = 0;
+    await wf.vedaaOnProspectCreatedHandler({ event: { data: { tenantId: A, prospectId: pI!.id } }, step });
+    check('inngest: imported prospect -> csv_import trigger', sends.length === 1 && sends[0]!.data.trigger === 'csv_import', sends);
+  } else check('inngest: imported prospect -> csv_import trigger (could not seed import)', false);
+  sends.length = 0;
+  await wf.vedaaOnProspectCreatedHandler({ event: { data: { tenantId: B, prospectId: pS!.id } }, step });
+  check('inngest: disabled tenant sends nothing', sends.length === 0, sends);
+
+  // ---- old enrichment yields
+  let enrichCalls = 0;
+  const enrichStub = async () => { enrichCalls++; throw new Error('should not be called'); };
+  const rEn = await runWithSystemContext(A, () => enrichProspect(A, pS!.id, { create: enrichStub as never }));
+  check('inngest: old enrichment yields when vedaa on', rEn.status === 'skipped' && (rEn as { reason?: string }).reason === 'Vedaa handles enrichment for this workspace.' && enrichCalls === 0, rEn);
+
+  // ---- refresh picks only stale cards of open deals
+  const mkCo = async (n: string) => (await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.companies).values({ tenantId: A, name: `${n} ${stamp}` }).returning()))[0]!.id;
+  const cStale = await mkCo('Stale');
+  const cFresh = await mkCo('FreshR');
+  const cStaleNoDeal = await mkCo('StaleNoDeal');
+  const cStaleLost = await mkCo('StaleLost');
+  await mkDeal(A, `d-stale ${stamp}`, cStale, 'qualified');
+  await mkDeal(A, `d-fresh ${stamp}`, cFresh, 'qualified');
+  await mkDeal(A, `d-lost ${stamp}`, cStaleLost, 'lost');
+  const mkCard = (id: string, ver: number, stale: string) =>
+    db.execute(sql`INSERT INTO research_cards (tenant_id, entity_type, entity_id, version, card, stale_after) VALUES (${A}, 'company', ${id}, ${ver}, '{}'::jsonb, ${stale}::timestamptz)`);
+  await mkCard(cStale, 1, '2020-01-01'); await mkCard(cStale, 2, '2020-02-01');
+  await mkCard(cFresh, 1, '2099-01-01');
+  await mkCard(cStaleNoDeal, 1, '2020-01-01');
+  await mkCard(cStaleLost, 1, '2020-01-01');
+  sends.length = 0;
+  const rr = await wf.vedaaRefreshDailyHandler({ step });
+  const mine = sends.filter((x) => x.data.tenantId === A);
+  check('inngest: refresh picks only stale cards of open deals', mine.length === 1 && mine[0]!.data.entityId === cStale && mine[0]!.data.trigger === 'scheduled_refresh' && mine[0]!.data.requestedBy === null && sends.every((x) => x.data.tenantId !== B), { mine, rr });
+
+  // ---- refresh cap 50, oldest first
+  const bulkIds: string[] = [];
+  for (let i = 0; i < 52; i++) {
+    const c = await mkCo(`Bulk${i}`);
+    bulkIds.push(c);
+    await mkDeal(A, `d-bulk${i} ${stamp}`, c, 'qualified');
+    await mkCard(c, 1, new Date(Date.UTC(2021, 0, 1 + i)).toISOString());
+  }
+  sends.length = 0;
+  await wf.vedaaRefreshDailyHandler({ step });
+  const mine2 = sends.filter((x) => x.data.tenantId === A);
+  check('inngest: refresh capped at 50 per tenant', mine2.length === 50, mine2.length);
+  check('inngest: refresh sends the oldest-stale cards first', mine2.some((x) => x.data.entityId === cStale) && !mine2.some((x) => x.data.entityId === bulkIds[51]) && !mine2.some((x) => x.data.entityId === bulkIds[50]), mine2.length);
+
+  wf.setVedaaDepsForTest(null);
+  if (prevCap === undefined) delete process.env.AGENT_DAILY_COST_CAP_USD;
+  else process.env.AGENT_DAILY_COST_CAP_USD = prevCap;
+}
+
 async function main() {
   const { db, client } = await import('../src/db/index');
   const s = await import('../src/db/schema');
@@ -650,6 +777,7 @@ async function main() {
     await sectionGuardrails(ctx);
     await sectionSuggestions(ctx);
     await sectionVedaa(ctx);
+    await sectionInngest(ctx);
   } catch (err) {
     check('selftest crashed', false, String(err));
   } finally {
