@@ -110,16 +110,28 @@ function parseRobots(txt: string): Rule[] {
   return chosen.flatMap((g) => g.rules);
 }
 
-function ruleRegex(pattern: string): RegExp {
+/** Linear robots pattern match (`*` wildcard, trailing `$` anchor). No regex, so hostile patterns cannot backtrack. */
+export function pathMatches(pattern: string, path: string): boolean {
   const anchored = pattern.endsWith('$');
-  const body = (anchored ? pattern.slice(0, -1) : pattern).replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
-  return new RegExp(`^${body}${anchored ? '$' : ''}`);
+  const parts = (anchored ? pattern.slice(0, -1) : pattern).split('*');
+  const first = parts[0];
+  if (!path.startsWith(first)) return false;
+  let pos = first.length;
+  if (parts.length === 1) return anchored ? path.length === pos : true;
+  for (let i = 1; i < parts.length - 1; i++) {
+    const idx = path.indexOf(parts[i], pos);
+    if (idx < 0) return false;
+    pos = idx + parts[i].length;
+  }
+  const last = parts[parts.length - 1];
+  if (anchored) return path.length - last.length >= pos && path.endsWith(last);
+  return path.indexOf(last, pos) >= 0;
 }
 
 function robotsAllows(rules: Rule[], path: string): boolean {
   let best: Rule | null = null;
   for (const r of rules) {
-    if (!ruleRegex(r.pattern).test(path)) continue;
+    if (!pathMatches(r.pattern, path)) continue;
     if (!best || r.pattern.length > best.pattern.length || (r.pattern.length === best.pattern.length && r.allow)) best = r;
   }
   return best ? best.allow : true;
@@ -129,12 +141,43 @@ function robotsAllows(rules: Rule[], path: string): boolean {
 
 const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
 
+const BLOCK = /^<(head|script|style|nav|footer|noscript|svg)(?=[\s>/])/i;
+
+/** Single linear pass: removes comments and whole head/script/style/nav/footer/noscript/svg blocks (unterminated ones drop the rest). */
+function stripBlocks(html: string): string {
+  const lower = html.toLowerCase();
+  const idx = lower.length === html.length ? lower : html;
+  let out = '';
+  let i = 0;
+  for (;;) {
+    const j = html.indexOf('<', i);
+    if (j < 0) return out + html.slice(i);
+    out += html.slice(i, j);
+    if (html.startsWith('<!--', j)) {
+      const e = html.indexOf('-->', j + 4);
+      if (e < 0) return out;
+      out += ' ';
+      i = e + 3;
+      continue;
+    }
+    const m = BLOCK.exec(html.slice(j, j + 12));
+    if (!m) {
+      out += '<';
+      i = j + 1;
+      continue;
+    }
+    const e = idx.indexOf(`</${m[1].toLowerCase()}`, j + 2);
+    if (e < 0) return out;
+    const gt = html.indexOf('>', e);
+    out += ' ';
+    if (gt < 0) return out;
+    i = gt + 1;
+  }
+}
+
 /** Drops head, script, style, nav, footer and tags, decodes common entities, collapses whitespace. */
 export function htmlToText(html: string): string {
-  return html
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/<(head|script|style|nav|footer|noscript|svg)\b[\s\S]*?<\/\1\s*>/gi, ' ')
-    .replace(/<(head|script|style|nav|footer|noscript|svg)\b[\s\S]*$/i, ' ') // unterminated (body was cut)
+  return stripBlocks(html)
     .replace(/<[^>]*>?/g, ' ')
     .replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e: string) => {
       if (e[0] === '#') {
@@ -148,7 +191,7 @@ export function htmlToText(html: string): string {
 }
 
 function pageTitle(html: string): string | null {
-  const m = /<title\b[^>]*>([\s\S]*?)<\/title\s*>/i.exec(html);
+  const m = /<title\b[^>]{0,200}>([\s\S]{0,2000}?)<\/title\s*>/i.exec(html.slice(0, 4096));
   const t = m ? htmlToText(m[1]) : '';
   return t ? t.slice(0, 300) : null;
 }
@@ -172,40 +215,57 @@ export class WebsiteFetchProvider implements ResearchProvider {
   private readonly timeoutMs: number;
   private readonly maxBytes: number;
   private readonly maxPages: number;
+  private readonly totalTimeoutMs: number;
 
-  constructor(opts: { fetchImpl?: typeof fetch; resolveHost?: (host: string) => Promise<string[]>; timeoutMs?: number; maxBytes?: number; maxPages?: number } = {}) {
+  constructor(opts: { fetchImpl?: typeof fetch; resolveHost?: (host: string) => Promise<string[]>; timeoutMs?: number; maxBytes?: number; maxPages?: number; totalTimeoutMs?: number } = {}) {
     this.fetchImpl = opts.fetchImpl ?? ((...a) => fetch(...a));
     this.resolveHost = opts.resolveHost ?? defaultResolve;
     this.timeoutMs = opts.timeoutMs ?? 10_000;
     this.maxBytes = opts.maxBytes ?? 200_000;
     this.maxPages = opts.maxPages ?? 5;
+    this.totalTimeoutMs = opts.totalTimeoutMs ?? 30_000;
   }
 
   async gather(subject: ResearchSubject, opts: { signal?: AbortSignal }): Promise<{ sources: ResearchSource[]; note?: string }> {
     const sources: ResearchSource[] = [];
+    const total = new AbortController();
+    const timer = setTimeout(() => total.abort(), this.totalTimeoutMs);
+    const onOuter = () => total.abort();
+    if (opts.signal?.aborted) total.abort();
+    else opts.signal?.addEventListener('abort', onOuter, { once: true });
+    const signal = total.signal;
     try {
       const start = this.parseStart(subject.domain);
-      if (!start || opts.signal?.aborted) return { sources };
+      if (!start || signal.aborted) return { sources };
       const robots = new Map<string, Promise<Rule[] | 'deny'>>();
 
-      const home = await this.fetchPage(start, robots, opts.signal);
+      // maxPages caps fetch attempts (home counts as one), not just successes.
+      const home = await this.fetchPage(start, robots, signal);
       if (!home) return { sources };
       const homeSrc = this.toSource(home);
       if (homeSrc) sources.push(homeSrc);
 
       const seen = new Set([pageKey(home.url)]);
       const homeHost = new URL(home.url).hostname;
+      const candidates: string[] = [];
       for (const link of extractLinks(home.body, home.url)) {
-        if (sources.length >= this.maxPages || opts.signal?.aborted) break;
+        if (candidates.length >= this.maxPages - 1) break;
         const u = new URL(link);
         if (u.hostname !== homeHost || !PAGE_PATH.test(u.pathname) || seen.has(pageKey(link))) continue;
         seen.add(pageKey(link));
-        const page = await this.fetchPage(link, robots, opts.signal);
+        candidates.push(link);
+      }
+      for (const link of candidates) {
+        if (signal.aborted) break;
+        const page = await this.fetchPage(link, robots, signal);
         const src = page ? this.toSource(page) : null;
         if (src) sources.push(src);
       }
     } catch {
       // best-effort provider: never throws
+    } finally {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', onOuter);
     }
     return { sources };
   }
@@ -234,7 +294,7 @@ export class WebsiteFetchProvider implements ResearchProvider {
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
     if (url.username || url.password) return false;
     if (url.port !== '' && url.port !== '80' && url.port !== '443') return false;
-    const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    const host = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
     if (!host) return false;
     if (isIP(host) !== 0) return isPublicIp(host);
     if (!host.includes('.') || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return false;
@@ -252,7 +312,7 @@ export class WebsiteFetchProvider implements ResearchProvider {
     let p = cache.get(key);
     if (!p) {
       p = (async (): Promise<Rule[] | 'deny'> => {
-        const r = await this.fetchGuarded(`${url.protocol}//${url.host}/robots.txt`, null, signal);
+        const r = await this.fetchGuarded(`${url.protocol}//${url.host}/robots.txt`, null, signal, true);
         if (!r) return 'deny'; // unreachable robots.txt: stay out
         if (r.status >= 400 && r.status < 500) return [];
         if (r.status >= 300) return 'deny';
@@ -274,7 +334,7 @@ export class WebsiteFetchProvider implements ResearchProvider {
    * One request chain (initial URL plus up to 3 manual redirects) under a single timeout. With `robots` set,
    * every hop is checked against that host's robots.txt before it is fetched.
    */
-  private async fetchGuarded(startUrl: string, robots: Map<string, Promise<Rule[] | 'deny'>> | null, outer?: AbortSignal): Promise<Fetched | null> {
+  private async fetchGuarded(startUrl: string, robots: Map<string, Promise<Rule[] | 'deny'>> | null, outer?: AbortSignal, anyType = false): Promise<Fetched | null> {
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), this.timeoutMs);
     const onOuter = () => ac.abort();
@@ -300,6 +360,7 @@ export class WebsiteFetchProvider implements ResearchProvider {
           this.fetchImpl(current.toString(), {
             method: 'GET',
             redirect: 'manual',
+            cache: 'no-store',
             signal: ac.signal,
             headers: { 'user-agent': UA, accept: 'text/html,text/plain;q=0.9,*/*;q=0.1' },
           }),
@@ -313,7 +374,7 @@ export class WebsiteFetchProvider implements ResearchProvider {
         }
         const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
         const ok = res.status >= 200 && res.status < 300;
-        const okType = contentType.startsWith('text/html') || contentType.startsWith('text/plain');
+        const okType = anyType || contentType.startsWith('text/html') || contentType.startsWith('text/plain');
         if (!ok || !okType) {
           void res.body?.cancel().catch(() => undefined);
           return { url: current.toString(), status: res.status, contentType, body: '' };
@@ -360,11 +421,22 @@ function pageKey(url: string): string {
   return `${u.host}${u.pathname.replace(/\/+$/, '')}`;
 }
 
+const HREF = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i;
+const MAX_LINKS = 2_000;
+
 function extractLinks(html: string, base: string): string[] {
   const out: string[] = [];
-  const re = /<a\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
-  for (let m = re.exec(html); m; m = re.exec(html)) {
-    const href = (m[1] ?? m[2] ?? m[3] ?? '').trim();
+  let i = 0;
+  for (;;) {
+    const j = html.indexOf('<a', i);
+    if (j < 0 || out.length >= MAX_LINKS) break;
+    i = j + 2;
+    if (!/[\s]/.test(html[j + 2] ?? '')) continue;
+    const win = html.slice(j, j + 2000); // bounded attribute section
+    const gt = win.indexOf('>');
+    if (gt < 0) continue;
+    const m = HREF.exec(win.slice(0, gt));
+    const href = (m?.[1] ?? m?.[2] ?? m?.[3] ?? '').trim();
     if (!href || href.startsWith('#')) continue;
     try {
       const u = new URL(href, base);

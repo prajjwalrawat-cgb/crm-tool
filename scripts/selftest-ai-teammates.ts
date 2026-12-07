@@ -119,7 +119,7 @@ async function sectionPrompts() {
 }
 
 async function sectionFetch() {
-  const { WebsiteFetchProvider, htmlToText } = await import('../src/lib/ai-teammates/core/tools/website-fetch');
+  const { WebsiteFetchProvider, htmlToText, pathMatches } = await import('../src/lib/ai-teammates/core/tools/website-fetch');
   const pub = async () => ['93.184.216.34'];
   const html = (body: string, status = 200, ct = 'text/html; charset=utf-8') => new Response(body, { status, headers: { 'content-type': ct } });
   const mk = (handler: (url: string, init?: RequestInit) => Response | Promise<Response>, o: Record<string, unknown> = {}) => {
@@ -255,6 +255,80 @@ async function sectionFetch() {
     let threw = false;
     try { await run(err.p, 'acme.com'); } catch { threw = true; }
     check('fetch errors do not throw', !threw);
+  }
+
+  // fix round 1
+  {
+    const timed = async (fn: () => unknown) => { const t = Date.now(); await fn(); return Date.now() - t; };
+    // 1. robots wildcard matcher is linear
+    const evil = '/*a*a*a*a*a*a*a*a*a*a*a*a*b';
+    const path = '/about' + 'a'.repeat(5000);
+    let res = true;
+    const ms = await timed(() => { res = pathMatches(evil, path); });
+    check('robots wildcard matcher linear and correct', ms < 50 && res === false, { ms, res });
+    check('pathMatches semantics', pathMatches('/a*c', '/abbc') && !pathMatches('/a*c$', '/abbcd') && pathMatches('/a*c$', '/abbc') && pathMatches('/x', '/xy') && !pathMatches('/x$', '/xy') && pathMatches('/*.pdf$', '/a/b.pdf') && !pathMatches('/y', '/x'));
+    // 2. hostile html
+    const hostile: [string, string][] = [['links', '<a b'.repeat(50_000)], ['title', '<title>'.repeat(28_000)], ['svg', '<svg '.repeat(40_000)]];
+    for (const [n, body] of hostile) {
+      const m = mk((u) => (u.endsWith('/robots.txt') ? html('', 404) : html(body)));
+      const t = await timed(() => run(m.p, 'acme.com'));
+      check(`hostile html (${n}) fast`, t < 200, t);
+    }
+    // 3. attempts bounded
+    {
+      const links = Array.from({ length: 1000 }, (_, i) => `<a href="/about/${i}">x</a>`).join('');
+      const m = mk((u) => (u.endsWith('/robots.txt') ? html('', 404) : u === 'https://acme.com/' ? html(links) : html('nope', 404)), { maxPages: 5 });
+      await run(m.p, 'acme.com');
+      check('crawl attempts capped at maxPages (+robots)', m.calls.length <= 6, m.calls.length);
+    }
+    {
+      const ac = new WebsiteFetchProvider({ fetchImpl: (async () => html('x')) as unknown as typeof fetch, resolveHost: pub, totalTimeoutMs: 1 });
+      check('totalTimeoutMs option accepted', (await run(ac, 'acme.com')).sources.length <= 1);
+      const stuck = mk(() => new Promise<Response>(() => {}), { timeoutMs: 10_000, totalTimeoutMs: 60 });
+      const t = await timed(() => run(stuck.p, 'acme.com'));
+      check('total gather deadline', t < 500, t);
+    }
+    // 4. robots content-type
+    for (const [label, ct] of [['octet-stream', 'application/octet-stream'], ['missing', null]] as const) {
+      const m = mk((u) => {
+        if (!u.endsWith('/robots.txt')) return html('<p>x</p>');
+        const r = new Response('User-agent: *\nDisallow: /');
+        if (ct) r.headers.set('content-type', ct);
+        else r.headers.delete('content-type');
+        return r;
+      });
+      const r = await run(m.p, 'acme.com');
+      check(`robots disallow honoured (${label} content-type)`, r.sources.length === 0 && m.calls.length === 1, m.calls);
+    }
+    // minors
+    for (const d of ['http://2130706433/', 'http://0x7f.1/', 'localhost.']) {
+      const m = mk(() => html('x'));
+      check(`refused ${d}`, (await run(m.p, d)).sources.length === 0 && m.calls.length === 0, m.calls);
+    }
+    {
+      const m = mk((u) => (u.endsWith('/robots.txt') ? new Response(null, { status: 302, headers: { location: 'http://10.0.0.1/robots.txt' } }) : html('x')));
+      const r = await run(m.p, 'acme.com');
+      check('robots redirect to private refused', r.sources.length === 0 && !m.calls.some((c) => c.includes('10.0.0.1')) && m.calls.length === 1, m.calls);
+    }
+    {
+      const hdrs: RequestInit[] = [];
+      const m = mk((u, init) => { if (init) hdrs.push(init); return html('<p>x</p>'); });
+      await run(m.p, 'acme.com');
+      check('fetch uses cache no-store', hdrs.length > 0 && hdrs.every((h) => h.cache === 'no-store'));
+      const trail = mk(() => html('<p>x</p>'), { resolveHost: async (h: string) => (h.endsWith('.') ? ['10.0.0.1'] : ['93.184.216.34']) });
+      check('trailing dot stripped before resolve', (await run(trail.p, 'acme.com.')).sources.length === 1);
+    }
+    {
+      const stall = mk((u) => (u.endsWith('/robots.txt') ? html('', 404) : new Response(new ReadableStream<Uint8Array>({ start() {} }), { headers: { 'content-type': 'text/html' } })), { timeoutMs: 50 });
+      const t = await timed(() => run(stall.p, 'acme.com'));
+      check('timeout when body stalls after headers', t < 500, t);
+    }
+    {
+      const body = 'ab '.repeat(400_000);
+      const m = mk((u) => (u.endsWith('/robots.txt') ? html('', 404) : html(body, 200, 'text/plain')), { maxBytes: 5000 });
+      const r = await run(m.p, 'acme.com');
+      check('body capped at maxBytes (bytes actually read)', r.sources[0]?.text.length === 5000, r.sources[0]?.text.length);
+    }
   }
   // htmlToText
   {
