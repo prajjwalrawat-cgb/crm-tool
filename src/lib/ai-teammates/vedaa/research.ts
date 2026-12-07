@@ -174,8 +174,14 @@ async function latestCardMeta(tenantId: string, target: ResearchTarget): Promise
 
 // ---------- prompt assembly ----------
 
-/** Data can't close its wrapper: `</sources` etc. inside become `<\/...`. */
-const neutralise = (s: string) => s.replace(/<\/(sources|crm_context|subject|offer_library)/gi, '<\\/$1');
+/**
+ * Data can't close or fake-open a wrapper: `</sources`, `</ sources` and `<sources`
+ * (any of our tag names, any case) inside data become `<\/sources` / `<\sources`.
+ */
+const neutralise = (s: string) =>
+  s
+    .replace(/<\s*\/\s*(sources|crm_context|subject|offer_library)/gi, '<\\/$1')
+    .replace(/<\s*(sources|crm_context|subject|offer_library)/gi, '<\\$1');
 const show = (v: string | number | null | undefined) => (v == null || v === '' ? 'unknown' : neutralise(String(v)));
 const claimText = (c: unknown): string => (typeof c === 'string' ? c : JSON.stringify(c) ?? '');
 
@@ -209,7 +215,7 @@ function userTurn(facts: Facts, target: ResearchTarget, sources: ResearchSource[
   const src = sources.length
     ? sources
         .map((x, i) =>
-          [`[${i + 1}] url: ${neutralise(x.url)}`, `title: ${show(x.title)}`, `kind: ${x.kind} | fetched: ${x.fetchedAt.slice(0, 10)}`, neutralise(x.text.slice(0, SOURCE_TEXT_CAP))].join('\n'),
+          [`[${i + 1}] url: ${neutralise(x.url)}`, `title: ${show(x.title)}`, `kind: ${x.kind} | fetched: ${neutralise(String(x.fetchedAt ?? '').slice(0, 10))}`, neutralise(x.text.slice(0, SOURCE_TEXT_CAP))].join('\n'),
         )
         .join('\n---\n')
     : '(no public sources were found; field suggestions, signals and hooks are not possible)';
@@ -327,6 +333,7 @@ function planSuggestions(card: ResearchCard, facts: Facts, target: ResearchTarge
   dropped.field_suggestions_off_target = 0;
   dropped.field_suggestions_invalid = 0;
   dropped.field_suggestions_unchanged = 0;
+  dropped.field_suggestions_duplicate = 0;
   for (const fs of card.field_suggestions) {
     if (!allowed.has(fs.field)) {
       dropped.field_suggestions_off_target++;
@@ -338,7 +345,11 @@ function planSuggestions(card: ResearchCard, facts: Facts, target: ResearchTarge
       continue;
     }
     const current = facts.current[fs.field] ?? null;
-    if (norm(current) === norm(checked.value) || seen.has(fs.field)) {
+    if (seen.has(fs.field)) {
+      dropped.field_suggestions_duplicate++;
+      continue;
+    }
+    if (norm(current) === norm(checked.value)) {
       dropped.field_suggestions_unchanged++;
       continue;
     }
@@ -409,7 +420,14 @@ async function research({ tenantId, target, trigger, deps = {} }: { tenantId: st
     const notes = gathered.notes.length ? gathered.notes.join('; ').slice(0, 1000) : undefined;
 
     if (gathered.sources.length === 0 && context.events.length === 0) {
-      await finishRun(tenantId, runId, { status: 'skipped', skipReason: 'no_sources', error: notes, usage: mergeUsage(providerUsage, null, Date.now() - t0), promptVersion: prompt.version });
+      // A provider failure is probably transient: fail retryably (claimRun re-claims failed runs).
+      if (gathered.notes.length) {
+        await finishRun(tenantId, runId, { status: 'failed', error: `no_sources: ${notes ?? ''}`.slice(0, 1000), usage: mergeUsage(providerUsage, null, Date.now() - t0), promptVersion: prompt.version });
+        return { status: 'failed', runId, reason: 'no_sources', retryable: true };
+      }
+      // Genuinely nothing to go on: skip, but free the key so later data or sources can be tried.
+      await finishRun(tenantId, runId, { status: 'skipped', skipReason: 'no_sources', usage: mergeUsage(providerUsage, null, Date.now() - t0), promptVersion: prompt.version });
+      await releaseKey(tenantId, runId, key);
       return { status: 'skipped', runId, reason: 'no_sources' };
     }
 
@@ -539,8 +557,9 @@ const defaultSend: SendCardReady = async (name, data) => {
 };
 
 /**
- * A cost-cap skip must not block the same research once the cap resets: the
- * skipped row keeps its audit data but gives up the idempotency key.
+ * A cost-cap or no-sources skip must not block the same research later (the cap
+ * resets daily; sources appear): the skipped row keeps its audit data but gives
+ * up the idempotency key.
  */
 async function releaseKey(tenantId: string, runId: string, key: string): Promise<void> {
   await tenantTransaction((tx) =>

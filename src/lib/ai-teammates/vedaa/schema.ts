@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import { keepSourced } from '../core/guardrails';
+import { isHttpUrl, keepSourced, normaliseUrl } from '../core/guardrails';
 
 /**
  * Vedaa's Research Card: the source spec's card (docs/agents/source-spec.md,
@@ -98,6 +98,15 @@ export function postProcessCard(
   opts: { allowedUrls: Set<string>; offeringIds: Set<string>; now: Date },
 ): { card: ResearchCard; dropped: Record<string, number> } {
   const dropped: Record<string, number> = {};
+  // Only provider-supplied strings are ever stored: each kept source_url is replaced by
+  // the allowed URL it matched (first one wins for equal normalised forms).
+  const canonical = new Map<string, string>();
+  for (const u of opts.allowedUrls) {
+    if (!isHttpUrl(u)) continue;
+    const k = normaliseUrl(u);
+    if (!canonical.has(k)) canonical.set(k, u);
+  }
+  const canon = <T extends { source_url: string }>(item: T): T => ({ ...item, source_url: canonical.get(normaliseUrl(item.source_url)) ?? item.source_url });
 
   const indexed = card.signals.map((s, i) => ({ s, i, source_url: s.source_url }));
   const kept = keepSourced(indexed, opts.allowedUrls);
@@ -105,7 +114,7 @@ export function postProcessCard(
   const remap = new Map(kept.kept.map((k, newIdx) => [k.i, newIdx]));
   // `stale` is ours to set: whatever the model sent is replaced.
   const signals = kept.kept.map(({ s }) => {
-    const out = { type: s.type, summary: s.summary, ...(s.date !== undefined && { date: s.date }), source_url: s.source_url };
+    const out = canon({ type: s.type, summary: s.summary, ...(s.date !== undefined && { date: s.date }), source_url: s.source_url });
     return olderThan12Months(s.date, opts.now) ? { ...out, stale: true } : out;
   });
 
@@ -124,7 +133,7 @@ export function postProcessCard(
   dropped.offer_fit = card.offer_fit.length - offer_fit.length;
 
   return {
-    card: { ...card, signals, pain_hypotheses, offer_fit, personalisation_hooks: hooks.kept, field_suggestions: fields.kept },
+    card: { ...card, signals, pain_hypotheses, offer_fit, personalisation_hooks: hooks.kept.map(canon), field_suggestions: fields.kept.map(canon) },
     dropped,
   };
 }

@@ -461,6 +461,11 @@ async function sectionGuardrails() {
   );
   check('guardrails: http equals https', g.normaliseUrl('http://a.com/') === g.normaliseUrl('https://A.com'));
   check('guardrails: normalise keeps non-utm params, bad url lowercased', g.normaliseUrl('https://a.com/x?id=1&utm_z=2') === 'https://a.com/x?id=1' && g.normaliseUrl(' Not A URL ') === 'not a url');
+  check(
+    'guardrails: non-http schemes never normalise to a match',
+    g.normaliseUrl('javascript://ACME.test/about/?utm_a=%0aalert(1)#x') === '' && g.normaliseUrl('data:text/html,hi') === '' && g.normaliseUrl('ftp://a.com/x') === '' &&
+      g.keepSourced([{ source_url: 'javascript://a.com/x' }], new Set(['https://a.com/x'])).kept.length === 0,
+  );
   check('guardrails: banned claim is a hard fail', g.bannedClaimHit('We are ISO 27001 certified', [{ offerKey: 'o', approved: [], banned: ['iso 27001'] }]) === 'iso 27001');
   check('guardrails: no banned claim', g.bannedClaimHit('hello', [{ offerKey: 'o', approved: [], banned: ['iso 27001'] }]) === null);
   const w = (n: number) => Array.from({ length: n }, () => 'w').join(' ');
@@ -523,6 +528,24 @@ async function sectionVedaa() {
     ResearchCardSchema.parse(vedaaCard({ personalisation_hooks: [{ hook: 'x', source_url: 'https://other.test' }], field_suggestions: [{ field: 'industry', current_value: null, suggested_value: 'S', source_url: 'https://other.test', confidence: 0.9 }] })),
     { allowedUrls, offeringIds: new Set(), now },
   );
+  const evil = 'javascript://ACME.test/about/?utm_a=%0aalert(1)#%0aalert(document.cookie)';
+  const allowAbout = new Set(['https://acme.test/about']);
+  const sigs = (urls: string[]) => urls.map((u, i) => ({ type: 'news', summary: `s${i}`, date: '2026-11-01', source_url: u }));
+  const r5 = postProcessCard(ResearchCardSchema.parse(vedaaCard({ signals: sigs([evil]), personalisation_hooks: [{ hook: 'h', source_url: evil }], field_suggestions: [{ field: 'industry', current_value: null, suggested_value: 'S', source_url: evil, confidence: 0.9 }] })), { allowedUrls: allowAbout, offeringIds: new Set(), now });
+  check('vedaa: javascript: url dropped', r5.card.signals.length === 0 && r5.card.personalisation_hooks.length === 0 && r5.card.field_suggestions.length === 0, r5.card);
+  const r6 = postProcessCard(ResearchCardSchema.parse(vedaaCard({ signals: sigs(['data:text/html,<script>alert(1)</script>']) })), { allowedUrls: new Set(['data:text/html,<script>alert(1)</script>']), offeringIds: new Set(), now });
+  check('vedaa: data: url dropped', r6.card.signals.length === 0, r6.card.signals);
+  const variant = 'http://ACME.test/about/?utm_x=1#fragment';
+  const r7 = postProcessCard(ResearchCardSchema.parse(vedaaCard({ signals: sigs([variant]), personalisation_hooks: [{ hook: 'h', source_url: variant }], field_suggestions: [{ field: 'industry', current_value: null, suggested_value: 'S', source_url: variant, confidence: 0.9 }] })), { allowedUrls: allowAbout, offeringIds: new Set(), now });
+  check(
+    'vedaa: kept url stored as the provider url',
+    r7.card.signals[0]?.source_url === 'https://acme.test/about' && r7.card.personalisation_hooks[0]?.source_url === 'https://acme.test/about' && r7.card.field_suggestions[0]?.source_url === 'https://acme.test/about',
+    r7.card,
+  );
+  const ok = 'https://acme.test/news';
+  const r8 = postProcessCard(ResearchCardSchema.parse(vedaaCard({ signals: sigs([ok, 'https://bad.test/1', 'https://bad.test/2', ok]), pain_hypotheses: [{ pain: 'p', why_we_think_so: 'w', linked_signal_idx: [0, 1, 2, 3] }] })), { allowedUrls, offeringIds: new Set(), now });
+  check('vedaa: multi-drop re-index', r8.card.signals.length === 2 && JSON.stringify(r8.card.pain_hypotheses[0]?.linked_signal_idx) === '[0,1]' && r8.card.signals[1]?.summary === 's3', r8.card);
+
   check('vedaa: unsourced hooks and field suggestions dropped', r4.card.personalisation_hooks.length === 0 && r4.card.field_suggestions.length === 0 && r4.dropped.personalisation_hooks === 1 && r4.dropped.field_suggestions === 1, r4.dropped);
 }
 

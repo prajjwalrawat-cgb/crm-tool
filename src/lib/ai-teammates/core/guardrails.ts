@@ -11,11 +11,25 @@ import { tenantTransaction } from '@/lib/db-context';
 
 export type OfferClaims = { offerKey: string; approved: string[]; banned: string[] };
 
-/** Lowercase scheme/host, drop hash and utm_* params, drop one trailing slash, http == https. */
+/** True only for a parseable http: or https: URL. */
+export function isHttpUrl(u: string | null | undefined): boolean {
+  try {
+    const p = new URL((u ?? '').trim()).protocol;
+    return p === 'http:' || p === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Lowercase scheme/host, drop hash and utm_* params, drop one trailing slash, http == https.
+ * Any other scheme (javascript:, data:, ftp: ...) normalises to '' so it can never match.
+ */
 export function normaliseUrl(u: string): string {
   const raw = (u ?? '').trim();
   try {
     const url = new URL(raw);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
     url.hash = '';
     for (const key of [...url.searchParams.keys()]) {
       if (key.toLowerCase().startsWith('utm_')) url.searchParams.delete(key);
@@ -29,16 +43,20 @@ export function normaliseUrl(u: string): string {
   }
 }
 
-/** Keep only items whose source_url is in the allowed set (both sides normalised). */
+/**
+ * Keep only items whose source_url is an http(s) URL in the allowed set (both sides
+ * normalised). Kept items still carry the caller's string: callers that store it should
+ * swap in the allowed (provider) URL, see postProcessCard.
+ */
 export function keepSourced<T extends { source_url?: string | null }>(
   items: T[],
   allowedUrls: Set<string>,
 ): { kept: T[]; dropped: number } {
-  const allowed = new Set([...allowedUrls].map(normaliseUrl));
+  const allowed = new Set([...allowedUrls].filter(isHttpUrl).map(normaliseUrl));
   const kept: T[] = [];
   for (const item of items) {
     const url = item.source_url;
-    if (url && url.trim() && allowed.has(normaliseUrl(url))) kept.push(item);
+    if (url && isHttpUrl(url) && allowed.has(normaliseUrl(url))) kept.push(item);
   }
   return { kept, dropped: items.length - kept.length };
 }
