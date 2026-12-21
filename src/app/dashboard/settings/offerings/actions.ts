@@ -3,8 +3,10 @@
 import { revalidatePath } from 'next/cache';
 import { z } from 'zod';
 
-import { checkPermission } from '@/lib/auth-guard';
+import { saveOfferingLibraryCore } from '@/lib/ai-teammates/settings-actions';
+import { checkPermission, withTenantSession } from '@/lib/auth-guard';
 import { runWithTenantContext } from '@/lib/db-context';
+import { requireMembership } from '@/lib/membership';
 import {
   createOffering,
   DuplicateOfferingError,
@@ -230,4 +232,17 @@ export async function reorderOfferingsAction(
       return { ok: true };
     },
   );
+}
+
+/** Owner/admin: save the AI offer library fields (one-liner, claims, case studies, banned claims, tone). */
+export async function saveOfferingLibrary(id: string, input: unknown): Promise<OfferingSettingsResult> {
+  return await withTenantSession(async ({ tenant }) => {
+    const m = await requireMembership();
+    const res = await runWithTenantContext({ tenantId: tenant.id, userId: m.userId }, () =>
+      saveOfferingLibraryCore({ tenantId: tenant.id, userId: m.userId, role: m.role }, id, input),
+    );
+    if (!res.ok) return { ok: false, message: res.message };
+    revalidatePath('/dashboard/settings/offerings');
+    return { ok: true };
+  });
 }

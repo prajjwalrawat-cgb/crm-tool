@@ -882,6 +882,93 @@ async function sectionPanel(ctx: Ctx) {
   check('panel: another tenant cannot see the prospect', vxp.card === null && vxp.enabled === false, vxp);
 }
 
+async function sectionSettingsActions(ctx: Ctx) {
+  const { A, B, db } = ctx;
+  const { runWithSystemContext } = await import('../src/lib/db-context');
+  const act = await import('../src/lib/ai-teammates/settings-actions');
+  const st = await import('../src/lib/ai-teammates/core/settings');
+  const stamp = Date.now();
+  const ADMIN = { tenantId: A, userId: 'admin-1', role: 'admin' as const };
+  const OWNER = { tenantId: A, userId: 'owner-1', role: 'owner' as const };
+  const REP = { tenantId: A, userId: 'rep-1', role: 'member' as const };
+  const inA = <T,>(fn: () => Promise<T>) => runWithSystemContext(A, fn);
+
+  await inA(() => st.updateAgentSettings(A, 'vedaa', { enabled: false }, 'admin-1'));
+  const rep = await inA(() => act.saveAiTeammatesSettingsCore(REP, { enabled: true }));
+  const after = await inA(() => st.getAgentSettings(A, 'vedaa'));
+  check('settings-actions: non-admin cannot save', rep.ok === false && rep.reason === 'forbidden' && after.enabled === false, { rep, after });
+  const repLib = await inA(() => act.saveOfferingLibraryCore(REP, '00000000-0000-0000-0000-000000000001', { }));
+  check('settings-actions: non-admin cannot save offer library', repLib.ok === false && repLib.reason === 'forbidden', repLib);
+
+  const low = await inA(() => act.saveAiTeammatesSettingsCore(ADMIN, { settings: { dailyCostCapUsd: 0.1 } }));
+  const high = await inA(() => act.saveAiTeammatesSettingsCore(ADMIN, { settings: { dailyCostCapUsd: 501 } }));
+  const okCap = await inA(() => act.saveAiTeammatesSettingsCore(OWNER, { settings: { dailyCostCapUsd: 10 } }));
+  const cap = await inA(() => st.getWorkspaceCostCapUsd(A));
+  check('settings-actions: cost cap bounds', low.ok === false && high.ok === false && okCap.ok === true && cap === 10, { low, high, okCap, cap });
+
+  // partial patches must not reset what is already stored
+  await inA(() => act.saveAiTeammatesSettingsCore(ADMIN, { enabled: true, settings: { skills: { research: { enabled: true } }, idleDays: 14 } }));
+  await inA(() => act.saveAiTeammatesSettingsCore(ADMIN, { settings: { autofillEmptyFields: true } }));
+  const kept = await inA(() => st.getAgentSettings(A, 'vedaa'));
+  check(
+    'settings-actions: partial save keeps stored values',
+    kept.enabled && kept.settings.skills.research.enabled && kept.settings.idleDays === 14 && kept.settings.autofillEmptyFields && kept.settings.dailyCostCapUsd === 10,
+    kept,
+  );
+  const bad = await inA(() => act.saveAiTeammatesSettingsCore(ADMIN, { settings: { bogus: 1 } }));
+  check('settings-actions: unknown keys rejected', bad.ok === false && bad.reason === 'invalid', bad);
+
+  const prevFull = process.env.AGENTS_FULL_AUTO;
+  delete process.env.AGENTS_FULL_AUTO;
+  const fa = await inA(() => act.saveAiTeammatesSettingsCore(ADMIN, { settings: { skills: { research: { autonomy: 'full_auto' } } } }));
+  const faStored = await inA(() => st.getAgentSettings(A, 'vedaa'));
+  check('settings-actions: full_auto refused unless AGENTS_FULL_AUTO', fa.ok === false && faStored.settings.skills.research.autonomy !== 'full_auto', { fa, faStored });
+  process.env.AGENTS_FULL_AUTO = '1';
+  const fa2 = await inA(() => act.saveAiTeammatesSettingsCore(ADMIN, { settings: { skills: { research: { autonomy: 'full_auto' } } } }));
+  check('settings-actions: full_auto allowed when AGENTS_FULL_AUTO set', fa2.ok === true, fa2);
+  if (prevFull === undefined) delete process.env.AGENTS_FULL_AUTO;
+  else process.env.AGENTS_FULL_AUTO = prevFull;
+
+  const [off] = (await db.execute(
+    sql`INSERT INTO offerings (tenant_id, name, category) VALUES (${A}, ${`Lib Offer ${stamp}`}, 'product') RETURNING id`,
+  )) as unknown as Array<{ id: string }>;
+  const lib = (over: Record<string, unknown> = {}) => ({
+    oneLiner: 'Safety, simplified.',
+    targetPersonas: ['Head of EHS'],
+    painPoints: ['Audit prep takes weeks'],
+    approvedClaims: [{ claim: 'Cuts audit prep by 40%', proof: 'Customer survey', source: 'https://example.com/survey' }],
+    caseStudies: [{ title: 'Acme', summary: 'Rolled out in 3 plants', url: 'https://example.com/acme' }],
+    bannedClaims: ['ISO 27001'],
+    toneRules: 'Plain, no hype.',
+    ...over,
+  });
+  const saved = await inA(() => act.saveOfferingLibraryCore(ADMIN, off!.id, lib()));
+  const [row] = (await db.execute(
+    sql`SELECT one_liner, banned_claims, approved_claims, case_studies, tone_rules FROM offerings WHERE id = ${off!.id}`,
+  )) as unknown as Array<{ one_liner: string; banned_claims: string[]; approved_claims: Array<{ claim: string }>; case_studies: Array<{ title: string }>; tone_rules: string }>;
+  check(
+    'settings-actions: banned claims saved',
+    saved.ok === true && row?.banned_claims.join() === 'ISO 27001' && row.one_liner === 'Safety, simplified.' && row.approved_claims[0]?.claim === 'Cuts audit prep by 40%' && row.case_studies[0]?.title === 'Acme' && row.tone_rules === 'Plain, no hype.',
+    { saved, row },
+  );
+  const longClaim = await inA(() => act.saveOfferingLibraryCore(ADMIN, off!.id, lib({ bannedClaims: ['x'.repeat(301)] })));
+  const manyBanned = await inA(() => act.saveOfferingLibraryCore(ADMIN, off!.id, lib({ bannedClaims: Array.from({ length: 51 }, (_, i) => `c${i}`) })));
+  const manyApproved = await inA(() =>
+    act.saveOfferingLibraryCore(ADMIN, off!.id, lib({ approvedClaims: Array.from({ length: 31 }, (_, i) => ({ claim: `c${i}`, proof: '', source: '' })) })),
+  );
+  const badUrl = await inA(() => act.saveOfferingLibraryCore(ADMIN, off!.id, lib({ caseStudies: [{ title: 't', summary: '', url: 'javascript:alert(1)' }] })));
+  check(
+    'settings-actions: claim limits enforced',
+    [longClaim, manyBanned, manyApproved, badUrl].every((r) => r.ok === false && r.reason === 'invalid'),
+    { longClaim, manyBanned, manyApproved, badUrl },
+  );
+  const [still] = (await db.execute(sql`SELECT banned_claims FROM offerings WHERE id = ${off!.id}`)) as unknown as Array<{ banned_claims: string[] }>;
+  check('settings-actions: rejected save leaves the row untouched', still?.banned_claims.join() === 'ISO 27001', still);
+  const other = await runWithSystemContext(B, () => act.saveOfferingLibraryCore({ tenantId: B, userId: 'x', role: 'admin' }, off!.id, lib({ bannedClaims: ['hacked'] })));
+  const [after2] = (await db.execute(sql`SELECT banned_claims FROM offerings WHERE id = ${off!.id}`)) as unknown as Array<{ banned_claims: string[] }>;
+  check('settings-actions: another tenant cannot edit the offering', other.ok === false && after2?.banned_claims.join() === 'ISO 27001', { other, after2 });
+}
+
 async function main() {
   const { db, client } = await import('../src/db/index');
   const s = await import('../src/db/schema');
@@ -907,6 +994,7 @@ async function main() {
     await sectionVedaa(ctx);
     await sectionInngest(ctx);
     await sectionPanel(ctx);
+    await sectionSettingsActions(ctx);
   } catch (err) {
     check('selftest crashed', false, String(err));
   } finally {

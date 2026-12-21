@@ -43,6 +43,13 @@ export default async function OfferingsSettingsPage() {
             active: o.active,
             sortOrder: o.sortOrder,
             dealCount: o.dealCount,
+            oneLiner: o.oneLiner,
+            targetPersonas: o.targetPersonas,
+            painPoints: o.painPoints,
+            approvedClaims: o.approvedClaims,
+            caseStudies: o.caseStudies,
+            bannedClaims: o.bannedClaims,
+            toneRules: o.toneRules,
           }))}
         />
       </main>
