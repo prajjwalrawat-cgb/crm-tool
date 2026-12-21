@@ -134,38 +134,90 @@ ALTER TABLE "ai_suggestions" ALTER COLUMN "evidence_quote" DROP NOT NULL;
 --> statement-breakpoint
 ALTER TABLE "ai_suggestions" ALTER COLUMN "suggested_value" DROP NOT NULL;
 --> statement-breakpoint
--- Widened CHECKs: always DROP IF EXISTS + ADD so the final value lists are authoritative.
-ALTER TABLE "ai_suggestions" DROP CONSTRAINT IF EXISTS "ai_suggestions_entity_type_check";
+-- Widened / new CHECKs, guarded exactly like 0079 (REPLAY TRAP): every build
+-- replays all migrations, so a plain DROP + ADD would re-add this list after a
+-- later migration widened it and the validation scan would fail on rows holding
+-- the newer values (and it would lock + scan ai_suggestions on every deploy).
+-- Each block rewrites only when the constraint is missing or lacks this
+-- migration's marker value; the constraints new in 0085 are guarded by name.
+-- A later migration that widens one of these must keep the same guard.
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'ai_suggestions_entity_type_check' AND conrelid = '"ai_suggestions"'::regclass
+      AND pg_get_constraintdef(oid) LIKE '%''meeting''%'
+  ) THEN
+    ALTER TABLE "ai_suggestions" DROP CONSTRAINT IF EXISTS "ai_suggestions_entity_type_check";
+    ALTER TABLE "ai_suggestions" ADD CONSTRAINT "ai_suggestions_entity_type_check" CHECK ("entity_type" IN ('deal', 'contact', 'lead', 'prospect', 'company', 'meeting'));
+  END IF;
+END $$;
 --> statement-breakpoint
-ALTER TABLE "ai_suggestions" ADD CONSTRAINT "ai_suggestions_entity_type_check" CHECK ("entity_type" IN ('deal', 'contact', 'lead', 'prospect', 'company', 'meeting'));
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'ai_suggestions_field_check' AND conrelid = '"ai_suggestions"'::regclass
+      AND pg_get_constraintdef(oid) LIKE '%''company_domain''%'
+  ) THEN
+    ALTER TABLE "ai_suggestions" DROP CONSTRAINT IF EXISTS "ai_suggestions_field_check";
+    ALTER TABLE "ai_suggestions" ADD CONSTRAINT "ai_suggestions_field_check" CHECK ("field" IS NULL OR "field" IN (
+      'stage', 'amount', 'close_date', 'next_step',
+      'contact_name', 'contact_email', 'contact_phone', 'contact_designation',
+      'follow_up_task',
+      'industry', 'size_band', 'product_fit', 'icp_score',
+      'company_industry', 'company_domain', 'competitor', 'lost_reason', 'deal_contact_role', 'contact_create'));
+  END IF;
+END $$;
 --> statement-breakpoint
-ALTER TABLE "ai_suggestions" DROP CONSTRAINT IF EXISTS "ai_suggestions_field_check";
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'ai_suggestions_source_type_check' AND conrelid = '"ai_suggestions"'::regclass
+      AND pg_get_constraintdef(oid) LIKE '%''agent''%'
+  ) THEN
+    ALTER TABLE "ai_suggestions" DROP CONSTRAINT IF EXISTS "ai_suggestions_source_type_check";
+    ALTER TABLE "ai_suggestions" ADD CONSTRAINT "ai_suggestions_source_type_check" CHECK ("source_type" IN ('call', 'email', 'enrichment', 'agent'));
+  END IF;
+END $$;
 --> statement-breakpoint
-ALTER TABLE "ai_suggestions" ADD CONSTRAINT "ai_suggestions_field_check" CHECK ("field" IS NULL OR "field" IN (
-  'stage', 'amount', 'close_date', 'next_step',
-  'contact_name', 'contact_email', 'contact_phone', 'contact_designation',
-  'follow_up_task',
-  'industry', 'size_band', 'product_fit', 'icp_score',
-  'company_industry', 'company_domain', 'competitor', 'lost_reason', 'deal_contact_role', 'contact_create'));
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'ai_suggestion_sources_type_check' AND conrelid = '"ai_suggestion_sources"'::regclass
+      AND pg_get_constraintdef(oid) LIKE '%''agent''%'
+  ) THEN
+    ALTER TABLE "ai_suggestion_sources" DROP CONSTRAINT IF EXISTS "ai_suggestion_sources_type_check";
+    ALTER TABLE "ai_suggestion_sources" ADD CONSTRAINT "ai_suggestion_sources_type_check" CHECK ("source_type" IN ('call', 'email', 'enrichment', 'agent'));
+  END IF;
+END $$;
 --> statement-breakpoint
-ALTER TABLE "ai_suggestions" DROP CONSTRAINT IF EXISTS "ai_suggestions_source_type_check";
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'ai_suggestions_suggestion_type_check' AND conrelid = '"ai_suggestions"'::regclass
+  ) THEN
+    ALTER TABLE "ai_suggestions" DROP CONSTRAINT IF EXISTS "ai_suggestions_suggestion_type_check";
+    ALTER TABLE "ai_suggestions" ADD CONSTRAINT "ai_suggestions_suggestion_type_check" CHECK ("suggestion_type" IN ('field_update', 'stage_change', 'next_step', 'email_draft', 'whatsapp_draft', 'task', 'contact_create'));
+  END IF;
+END $$;
 --> statement-breakpoint
-ALTER TABLE "ai_suggestions" ADD CONSTRAINT "ai_suggestions_source_type_check" CHECK ("source_type" IN ('call', 'email', 'enrichment', 'agent'));
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'ai_suggestions_review_reason_code_check' AND conrelid = '"ai_suggestions"'::regclass
+  ) THEN
+    ALTER TABLE "ai_suggestions" DROP CONSTRAINT IF EXISTS "ai_suggestions_review_reason_code_check";
+    ALTER TABLE "ai_suggestions" ADD CONSTRAINT "ai_suggestions_review_reason_code_check" CHECK ("review_reason_code" IS NULL OR "review_reason_code" IN ('wrong_fact', 'wrong_tone', 'not_relevant', 'duplicate', 'other'));
+  END IF;
+END $$;
 --> statement-breakpoint
-ALTER TABLE "ai_suggestion_sources" DROP CONSTRAINT IF EXISTS "ai_suggestion_sources_type_check";
---> statement-breakpoint
-ALTER TABLE "ai_suggestion_sources" ADD CONSTRAINT "ai_suggestion_sources_type_check" CHECK ("source_type" IN ('call', 'email', 'enrichment', 'agent'));
---> statement-breakpoint
-ALTER TABLE "ai_suggestions" DROP CONSTRAINT IF EXISTS "ai_suggestions_suggestion_type_check";
---> statement-breakpoint
-ALTER TABLE "ai_suggestions" ADD CONSTRAINT "ai_suggestions_suggestion_type_check" CHECK ("suggestion_type" IN ('field_update', 'stage_change', 'next_step', 'email_draft', 'whatsapp_draft', 'task', 'contact_create'));
---> statement-breakpoint
-ALTER TABLE "ai_suggestions" DROP CONSTRAINT IF EXISTS "ai_suggestions_review_reason_code_check";
---> statement-breakpoint
-ALTER TABLE "ai_suggestions" ADD CONSTRAINT "ai_suggestions_review_reason_code_check" CHECK ("review_reason_code" IS NULL OR "review_reason_code" IN ('wrong_fact', 'wrong_tone', 'not_relevant', 'duplicate', 'other'));
---> statement-breakpoint
-ALTER TABLE "ai_suggestions" DROP CONSTRAINT IF EXISTS "ai_suggestions_field_update_has_field";
---> statement-breakpoint
-ALTER TABLE "ai_suggestions" ADD CONSTRAINT "ai_suggestions_field_update_has_field" CHECK ("suggestion_type" <> 'field_update' OR ("field" IS NOT NULL AND "evidence_quote" IS NOT NULL AND "suggested_value" IS NOT NULL));
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'ai_suggestions_field_update_has_field' AND conrelid = '"ai_suggestions"'::regclass
+  ) THEN
+    ALTER TABLE "ai_suggestions" DROP CONSTRAINT IF EXISTS "ai_suggestions_field_update_has_field";
+    ALTER TABLE "ai_suggestions" ADD CONSTRAINT "ai_suggestions_field_update_has_field" CHECK ("suggestion_type" <> 'field_update' OR ("field" IS NOT NULL AND "evidence_quote" IS NOT NULL AND "suggested_value" IS NOT NULL));
+  END IF;
+END $$;
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "ai_suggestions_tenant_agent_status_idx" ON "ai_suggestions" ("tenant_id", "agent_key", "status");
