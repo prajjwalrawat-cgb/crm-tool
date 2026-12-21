@@ -78,10 +78,25 @@ export function AiTeammatesForm({
       <section className={card}>
         <h2 className={heading}>Vedaa · Research agent</h2>
         <label className={`${label} mt-2`}>
-          <input type="checkbox" checked={enabled} disabled={pending} onChange={(e) => setEnabled(e.target.checked)} />
+          <input
+            type="checkbox"
+            checked={enabled}
+            disabled={pending}
+            onChange={(e) => {
+              const on = e.target.checked;
+              setEnabled(on);
+              // Vedaa does nothing without its research skill, so switching Vedaa on ticks Research too.
+              if (on && !research.enabled) setResearch({ ...research, enabled: true });
+            }}
+          />
           Enable Vedaa
         </label>
         <p className={help}>Researches prospects, companies and leads from public sources and proposes field updates. A person approves each one.</p>
+        {enabled && !research.enabled ? (
+          <p className="mt-1 text-[12px] text-amber-700 dark:text-amber-400">
+            Research is off, so Vedaa won&apos;t do anything and the research panel stays hidden. Tick Research below to use Vedaa.
+          </p>
+        ) : null}
 
         <h3 className="mt-3 text-[12px] font-medium text-slate-600 dark:text-[#A1A1AA]">Skills</h3>
         <div className="mt-1 flex items-center gap-3">
