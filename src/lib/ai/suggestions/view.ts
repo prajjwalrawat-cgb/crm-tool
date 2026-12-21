@@ -3,7 +3,8 @@ import type { FollowUpValue, SuggestionEntityType, SuggestionField, SuggestionSo
 
 // Type-only: erased at build, so this client-safe module does not pull in the server-only writer.
 import type { Evidence } from '@/lib/ai-teammates/core/suggestions';
-import { AGENT_DISPLAY } from '@/lib/ai-teammates/core/constants';
+// Value import only from the import-free display module (client bundles).
+import { AGENT_DISPLAY, isDisplayAgentKey } from '@/lib/ai-teammates/core/display';
 
 export type { Evidence };
 
@@ -61,9 +62,9 @@ export type SuggestionView = {
 export const LOW_CONFIDENCE = 0.6;
 
 function toAgent(key: string | null | undefined): SuggestionView['agent'] {
-  if (!key || !Object.prototype.hasOwnProperty.call(AGENT_DISPLAY, key)) return null;
-  const d = AGENT_DISPLAY[key as AgentKey];
-  return { key: key as AgentKey, name: d.name, avatar: d.avatar };
+  if (!key || !isDisplayAgentKey(key)) return null;
+  const d = AGENT_DISPLAY[key];
+  return { key, name: d.name, avatar: d.avatar };
 }
 
 function toEvidence(v: unknown): Evidence[] {
@@ -84,6 +85,14 @@ export function evidenceSources(evidence: Evidence[]): Array<{ href: string; hos
     }
   }
   return out;
+}
+
+/** The first supporting quote in the evidence (agent rows), or null. */
+export function evidenceQuote(evidence: Evidence[]): string | null {
+  for (const e of evidence) {
+    if (typeof e.quote === 'string' && e.quote.trim()) return e.quote.trim();
+  }
+  return null;
 }
 
 export function toSuggestionView(r: {

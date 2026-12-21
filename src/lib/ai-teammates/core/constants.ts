@@ -22,10 +22,8 @@ export const STALE_RUN_MINUTES = 10;
 export const VEDAA_ACTOR = 'agent:vedaa';
 export const DIYAA_ACTOR = 'agent:diyaa';
 
-export const AGENT_DISPLAY: Record<AgentKey, { name: string; role: string; avatar: string }> = {
-  vedaa: { name: 'Vedaa', role: 'Research agent', avatar: '/agents/vedaa.svg' },
-  diyaa: { name: 'Diyaa', role: 'Sales assistant', avatar: '/agents/diyaa.svg' },
-};
+/** Lives in the import-free ./display module so client code can use it. */
+export { AGENT_DISPLAY } from './display';
 
 /** USD per million tokens. */
 export const MODEL_PRICES: Record<string, { in: number; out: number; cacheRead: number }> = {

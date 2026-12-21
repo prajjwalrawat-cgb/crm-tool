@@ -7,7 +7,7 @@ import { useState, useTransition } from 'react';
 import { toast } from 'sonner';
 
 import type { FollowUpValue, SuggestionValue } from '@/db/schema/ai-suggestions';
-import { evidenceSources, formatSuggestionValue, type SuggestionView } from '@/lib/ai/suggestions/view';
+import { evidenceQuote, evidenceSources, formatSuggestionValue, type SuggestionView } from '@/lib/ai/suggestions/view';
 import { SIZE_BANDS } from '@/lib/prospects/rules';
 
 import { acceptSuggestion, editAndAcceptSuggestion, rejectSuggestion } from '../actions';
@@ -59,6 +59,7 @@ export function SuggestionItem({
   const canEdit = !(s.field === 'product_fit' && (choices?.length ?? 0) === 0);
   const pct = Math.round(s.confidence * 100);
   const webSources = s.agent ? evidenceSources(s.evidence) : [];
+  const webQuote = webSources.length > 0 ? evidenceQuote(s.evidence) : null;
   const SourceIcon = s.sourceType === 'call' ? Phone : s.sourceType === 'email' ? Mail : Sparkles;
 
   if (done) {
@@ -104,13 +105,16 @@ export function SuggestionItem({
       </div>
 
       {webSources.length > 0 ? (
-        <p className="mt-1.5 flex flex-wrap items-center gap-x-2 border-l-2 border-indigo-200 pl-2 text-slate-600 dark:border-indigo-500/40 dark:text-[#A1A1AA]">
-          {webSources.map((w) => (
-            <a key={w.href} href={w.href} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-0.5 text-indigo-600 hover:underline dark:text-indigo-300">
-              Source: {w.host} <ExternalLink className="h-2.5 w-2.5" aria-hidden />
-            </a>
-          ))}
-        </p>
+        <div className="mt-1.5 border-l-2 border-indigo-200 pl-2 dark:border-indigo-500/40">
+          {webQuote ? <blockquote className="italic text-slate-600 dark:text-[#A1A1AA]">“{webQuote}”</blockquote> : null}
+          <p className="mt-0.5 flex flex-wrap items-center gap-x-2 text-slate-600 dark:text-[#A1A1AA]">
+            {webSources.map((w) => (
+              <a key={w.href} href={w.href} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-0.5 text-indigo-600 hover:underline dark:text-indigo-300">
+                Source: {w.host} <ExternalLink className="h-2.5 w-2.5" aria-hidden />
+              </a>
+            ))}
+          </p>
+        </div>
       ) : (
         <blockquote className="mt-1.5 border-l-2 border-indigo-200 pl-2 italic text-slate-600 dark:border-indigo-500/40 dark:text-[#A1A1AA]">
           “{s.quote}”

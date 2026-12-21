@@ -565,7 +565,7 @@ async function sectionVedaa() {
 }
 
 async function sectionView() {
-  const { toSuggestionView, evidenceSources } = await import('../src/lib/ai/suggestions/view');
+  const { toSuggestionView, evidenceSources, evidenceQuote } = await import('../src/lib/ai/suggestions/view');
   const base = {
     id: 's1',
     field: 'industry' as const,
@@ -612,6 +612,18 @@ async function sectionView() {
     { source_url: 'https://www.acme.in/about' },
     { quote: 'no url' },
   ]);
+  // M4: view.ts is imported by client components: its only value import is the import-free display module.
+  const { readFileSync } = await import('node:fs');
+  const valueImports = (f: string) => [...readFileSync(f, 'utf8').matchAll(/^import\s+(?!type\s)[^;]*?from\s+'([^']+)'/gm)].map((m) => m[1]);
+  const viewImports = valueImports('src/lib/ai/suggestions/view.ts');
+  const displayImports = valueImports('src/lib/ai-teammates/core/display.ts');
+  check('view.ts value-imports only the import-free display module', JSON.stringify(viewImports) === JSON.stringify(['@/lib/ai-teammates/core/display']) && displayImports.length === 0, { viewImports, displayImports });
+  const co = toSuggestionView({ ...base, entityType: 'company', entityId: 'c1', field: 'company_industry', agentKey: 'vedaa' });
+  check('company suggestion links to the company page', co.entityHref === '/dashboard/companies/c1', co.entityHref);
+  check(
+    'evidenceQuote: first non-empty quote, else null',
+    evidenceQuote([{ source_url: 'https://a.test' }, { quote: '  ' }, { quote: ' We make steel ', source_url: 'https://a.test' }]) === 'We make steel' && evidenceQuote([{ source_url: 'https://a.test' }]) === null,
+  );
   check('sources: http(s) only, deduped, www stripped', srcs.length === 2 && srcs[0]!.host === 'acme.in' && srcs[1]!.host === 'news.example.com', srcs);
 }
 
