@@ -141,7 +141,7 @@ async function main() {
     check('extract: two pending suggestions (close_date, amount); invalid stage dropped', r1.status === 'done' && after1.length === 2 && after1.every((x) => x.status === 'pending'), { r1, n: after1.length });
     const cd = after1.find((x) => x.field === 'close_date')!;
     const am = after1.find((x) => x.field === 'amount')!;
-    check('extract: close_date 2026-12-15, current 2027-01-31, evidence quoted', cd?.suggestedValue === '2026-12-15' && cd.currentValueAtSuggestion === '2027-01-31' && cd.evidenceQuote.includes('15 December'));
+    check('extract: close_date 2026-12-15, current 2027-01-31, evidence quoted', cd?.suggestedValue === '2026-12-15' && cd.currentValueAtSuggestion === '2027-01-31' && cd.evidenceQuote!.includes('15 December'));
     check('extract: amount 1200000, current 800000', am?.suggestedValue === 1200000 && am.currentValueAtSuggestion === 800000);
     check('extract: AI never wrote the deal', (await readDeal()).expectedCloseDate === '2027-01-31');
     const inv = await runWithSystemContext(A, () => tenantTransaction((tx) => tx.select().from(s.aiInvocations).where(and(eq(s.aiInvocations.tenantId, A), eq(s.aiInvocations.kind, 'ai_suggestions')))));

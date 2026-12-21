@@ -38,6 +38,10 @@ import {
   reportRollupRecent,
   staleDealsScan,
   teamMetricsMonthly,
+  vedaaOnLeadCreated,
+  vedaaOnProspectCreated,
+  vedaaRefreshDaily,
+  vedaaResearch,
   workflowRunsRetention,
 } from '@/lib/inngest/workflows';
 
@@ -86,6 +90,10 @@ export const { GET, POST, PUT } = serve({
     reportRollupRecent,
     staleDealsScan,
     teamMetricsMonthly,
+    vedaaOnLeadCreated,
+    vedaaOnProspectCreated,
+    vedaaRefreshDaily,
+    vedaaResearch,
     workflowRunsRetention,
   ],
 });

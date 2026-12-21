@@ -24,6 +24,8 @@ export const AI_INVOCATION_KINDS = [
   'lead_mapping',
   /** Claude deal/contact field suggestions (ai_suggestions). */
   'ai_suggestions',
+  /** AI Teammates agent run (Vedaa/Diyaa). metadata: agentRunId, agent, skill, status. */
+  'agent',
 ] as const;
 export type AiInvocationKind = (typeof AI_INVOCATION_KINDS)[number];
 

@@ -177,6 +177,19 @@ A daily list of the deals that need each rep: overdue follow-ups, closing soon, 
 - No new environment variables. Migrations `0083` and `0084` run in the build chain.
 - Tests: `pnpm selftest:focus` and `pnpm selftest:focus-db` (test database, never production).
 
+## AI Teammates
+
+Vedaa is the first AI teammate: a research agent that builds a sourced research card for a prospect, company or deal and proposes field updates. Everything is off by default. Design: `docs/superpowers/specs/2026-12-07-ai-teammates-design.md`. Deviations from the original spec: `docs/agents/01-plan.md`.
+
+- What it does: reads the company website, runs a few web searches, adds internal data and (optionally) enrichment, then saves a research card with sources, confidence, offer fit and suggested field changes. The card shows in a research panel on the prospect, company and deal pages.
+- Turn it on: Settings, AI Teammates (owner and admin). Both the AI Teammates switch and the workspace AI setting must be on. Needs `ANTHROPIC_API_KEY`. Re-research is a button on the panel (needs permission to manage prospects).
+- Cost cap: one daily cap per workspace across all agents (default `AGENT_DAILY_COST_CAP_USD=5`, editable in settings). Web searches are counted at $10 per 1,000. Over the cap, runs are skipped and logged, not retried.
+- Privacy: web search and enrichment receive only the company name, its domain and, when relevant, a person's name and title. No emails, phone numbers, notes or call content leave the system for research. The website fetch refuses private and malformed hosts.
+- Review: nothing is written to a record without review. Field suggestions go into the AI suggestions queue. The one exception is the opt-in "fill empty fields" setting, which only fills fields that are blank. `full_auto` mode is refused unless `AGENTS_FULL_AUTO` is set.
+- Environment: `AGENT_MODEL_REASONING` (default `claude-sonnet-5-5`), `AGENT_MODEL_FAST` (default `claude-haiku-5-5`), `AGENT_DAILY_COST_CAP_USD`, `AGENTS_FULL_AUTO`, `APOLLO_API_KEY` (optional enrichment). See `.env.example`.
+- Migration `0085` runs in the build chain and is inert until a workspace turns agents on.
+- Tests: `pnpm selftest:ai-teammates` (pure) and `pnpm selftest:ai-teammates-db` (test database, never production). No test calls Claude.
+
 ## Learn More
 
 To learn more about Next.js, take a look at the following resources:

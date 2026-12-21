@@ -19,6 +19,7 @@ import { EntityOwnerCard } from '../../_components/entity-owner-card';
 import { EntityTasksPanel } from '../../_components/entity-tasks-panel';
 import { CustomFieldsDisplay } from '../../_components/custom-fields-display';
 import { EntityTimeline } from '../../_components/entity-timeline';
+import { VedaaResearchPanel } from '../../_components/vedaa-research-panel';
 import { NotesTimeline } from '../../_components/notes-timeline';
 import { resolveAuthorLookup } from '../../_components/author-lookup';
 import { updateCompanyOwnerAction } from '../actions';
@@ -275,6 +276,8 @@ export default async function AccountDetailPage({
 
           {/* CENTER — what is happening, across the whole account. */}
           <section className="space-y-4">
+            <VedaaResearchPanel entityType="company" entityId={company.id} />
+
             <EntityTasksPanel
               entityType="company"
               entityId={company.id}

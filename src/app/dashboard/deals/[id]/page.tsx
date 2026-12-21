@@ -88,6 +88,7 @@ import { LeadRoutingCard } from './_components/lead-routing-card';
 import { DealAuditCard } from './_components/deal-audit-card';
 import { SummaryCard } from './_components/summary-card';
 import { DealPathBar } from './_components/deal-path-bar';
+import { VedaaResearchPanel } from '../../_components/vedaa-research-panel';
 import { DealRiskCard } from './_components/deal-risk-card';
 import { DealScoreCard } from './_components/deal-score-card';
 import { ForecastCategorySelect } from './_components/forecast-category-select';
@@ -747,6 +748,7 @@ export default async function DealDetailPage({ params }: { params: Params }) {
                 just seen "82 healthy" needs "31 risk" in the same glance, and
                 each card states its own direction. */}
             {dealRisk ? <DealRiskCard risk={dealRisk} /> : null}
+            {deal.companyId ? <VedaaResearchPanel entityType="deal" entityId={deal.id} /> : null}
 
             {dealScore.current ? (
               <DealScoreCard

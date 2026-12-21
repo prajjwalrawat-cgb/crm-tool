@@ -6,6 +6,7 @@ import {
   aiSuggestions,
   aiSuggestionSources,
   calls,
+  companies,
   contacts,
   deals,
   emailMessages,
@@ -14,11 +15,14 @@ import {
   prospects,
   type AiSuggestion,
   type MembershipRole,
+  type SuggestionEntityType,
   type SuggestionField,
   type SuggestionSourceType,
   type SuggestionStatus,
+  type SuggestionType,
   type SuggestionValue,
 } from '@/db/schema';
+import type { AgentKey } from '@/db/schema/ai-teammates';
 import { recordActivity } from '@/lib/activity/recorder';
 import { recordAiInvocation } from '@/lib/ai/audit';
 import { tenantTransaction, type DbExecutor } from '@/lib/db-context';
@@ -116,15 +120,30 @@ async function prospectValues(tx: Tx | DbExecutor, tenantId: string, prospectId:
   return { ...p, values };
 }
 
+/** Company fields an agent may propose (0085). A deleted company is not found. */
+async function companyValues(tx: Tx | DbExecutor, tenantId: string, companyId: string) {
+  const [c] = await tx
+    .select({ id: companies.id, industry: companies.industry, domain: companies.domain, ownerId: companies.ownerId })
+    .from(companies)
+    .where(and(eq(companies.id, companyId), eq(companies.tenantId, tenantId), isNull(companies.deletedAt)));
+  if (!c) return null;
+  const values: TargetValues = { company_industry: c.industry ?? null, company_domain: c.domain ?? null };
+  return { ...c, values };
+}
+
 /** The live value of a suggestion's field right now (for stale detection). */
-export async function readLiveValue(tx: Tx, s: Pick<AiSuggestion, 'tenantId' | 'entityType' | 'entityId' | 'field'>): Promise<{ found: boolean; value: SuggestionValue }> {
-  if (s.field === 'follow_up_task') return { found: true, value: null };
+export async function readLiveValue(tx: Tx, s: Pick<AiSuggestion, 'tenantId' | 'entityType' | 'entityId'> & { field: SuggestionField | null }): Promise<{ found: boolean; value: SuggestionValue }> {
+  if (s.field === null || s.field === 'follow_up_task') return { found: true, value: null };
   if (s.entityType === 'prospect') {
     const p = await prospectValues(tx, s.tenantId, s.entityId);
     return p ? { found: true, value: p.values[s.field] ?? null } : { found: false, value: null };
   }
   if (s.entityType === 'contact') {
     const c = await contactValues(tx, s.tenantId, s.entityId);
+    return c ? { found: true, value: c.values[s.field] ?? null } : { found: false, value: null };
+  }
+  if (s.entityType === 'company') {
+    const c = await companyValues(tx, s.tenantId, s.entityId);
     return c ? { found: true, value: c.values[s.field] ?? null } : { found: false, value: null };
   }
   const d = await dealValues(tx, s.tenantId, s.entityId);
@@ -134,22 +153,80 @@ export async function readLiveValue(tx: Tx, s: Pick<AiSuggestion, 'tenantId' | '
 /* ------------------------------------------------------------ persistence */
 
 export type NewSuggestion = {
-  entityType: 'deal' | 'contact' | 'lead' | 'prospect';
+  entityType: SuggestionEntityType;
   entityId: string;
-  field: SuggestionField;
+  /** Null for non-field_update agent suggestions (drafts, tasks, contact creation). */
+  field: SuggestionField | null;
   current: SuggestionValue;
   value: SuggestionValue;
-  evidenceQuote: string;
+  evidenceQuote: string | null;
   confidence: number;
+  // AI Teammates (0085). All optional: the call / email / enrichment pipelines omit them.
+  agentKey?: string;
+  suggestionType?: SuggestionType;
+  payload?: Record<string, unknown>;
+  evidence?: unknown[];
+  agentRunId?: string;
 };
+
+/**
+ * Insert one pending suggestion; null when the (source, entity, field) unique
+ * index already holds it. Older pending suggestions for the same entity +
+ * field are superseded (never follow-up tasks or non-field rows, which are
+ * independent).
+ */
+export async function insertSuggestion(
+  tx: Tx,
+  args: { tenantId: string; sourceType: SuggestionSourceType; sourceId: string; model: string },
+  it: NewSuggestion,
+): Promise<string | null> {
+  const rows = await tx
+    .insert(aiSuggestions)
+    .values({
+      tenantId: args.tenantId,
+      entityType: it.entityType,
+      entityId: it.entityId,
+      field: it.field,
+      currentValueAtSuggestion: it.current,
+      suggestedValue: it.value,
+      evidenceQuote: it.evidenceQuote === null ? null : it.evidenceQuote.slice(0, 500),
+      sourceType: args.sourceType,
+      sourceId: args.sourceId,
+      confidence: Math.max(0, Math.min(1, it.confidence)),
+      model: args.model,
+      ...(it.agentKey ? { agentKey: it.agentKey } : {}),
+      ...(it.suggestionType ? { suggestionType: it.suggestionType } : {}),
+      ...(it.agentKey || it.suggestionType ? { targetEntityType: it.entityType, targetEntityId: it.entityId } : {}),
+      ...(it.payload !== undefined ? { payload: it.payload } : {}),
+      ...(it.evidence ? { evidence: it.evidence } : {}),
+      ...(it.agentRunId ? { agentRunId: it.agentRunId } : {}),
+    })
+    .onConflictDoNothing()
+    .returning({ id: aiSuggestions.id });
+  const id = rows[0]?.id;
+  if (!id) return null;
+  if (it.field !== null && it.field !== 'follow_up_task') {
+    await tx
+      .update(aiSuggestions)
+      .set({ status: 'superseded', decidedAt: new Date(), decisionNote: 'Superseded by a newer suggestion' })
+      .where(
+        and(
+          eq(aiSuggestions.tenantId, args.tenantId),
+          eq(aiSuggestions.entityId, it.entityId),
+          eq(aiSuggestions.field, it.field),
+          eq(aiSuggestions.status, 'pending'),
+          ne(aiSuggestions.id, id),
+        ),
+      );
+  }
+  return id;
+}
 
 /**
  * Insert pending suggestions for one source. Idempotent per
  * (source, entity, field) via the unique index. For prospect enrichment
  * (source_type 'enrichment', source_id = prospect id) the evidence quote is
- * the model's reasoning. Older pending suggestions
- * for the same entity + field from other sources are superseded (except
- * follow-up tasks, which are independent).
+ * the model's reasoning.
  */
 export async function persistSuggestions(
   tx: Tx,
@@ -157,39 +234,7 @@ export async function persistSuggestions(
 ): Promise<number> {
   let inserted = 0;
   for (const it of args.items) {
-    const rows = await tx
-      .insert(aiSuggestions)
-      .values({
-        tenantId: args.tenantId,
-        entityType: it.entityType,
-        entityId: it.entityId,
-        field: it.field,
-        currentValueAtSuggestion: it.current,
-        suggestedValue: it.value,
-        evidenceQuote: it.evidenceQuote.slice(0, 500),
-        sourceType: args.sourceType,
-        sourceId: args.sourceId,
-        confidence: Math.max(0, Math.min(1, it.confidence)),
-        model: args.model,
-      })
-      .onConflictDoNothing()
-      .returning({ id: aiSuggestions.id });
-    if (!rows[0]) continue;
-    inserted++;
-    if (it.field !== 'follow_up_task') {
-      await tx
-        .update(aiSuggestions)
-        .set({ status: 'superseded', decidedAt: new Date(), decisionNote: 'Superseded by a newer suggestion' })
-        .where(
-          and(
-            eq(aiSuggestions.tenantId, args.tenantId),
-            eq(aiSuggestions.entityId, it.entityId),
-            eq(aiSuggestions.field, it.field),
-            eq(aiSuggestions.status, 'pending'),
-            ne(aiSuggestions.id, rows[0].id),
-          ),
-        );
-    }
+    if (await insertSuggestion(tx, args, it)) inserted++;
   }
   return inserted;
 }
@@ -235,7 +280,7 @@ export type RunResult = { status: 'done'; created: number; dropped: number } | {
 
 async function runExtraction(args: {
   tenantId: string;
-  sourceType: Exclude<SuggestionSourceType, 'enrichment'>;
+  sourceType: Exclude<SuggestionSourceType, 'enrichment' | 'agent'>;
   sourceId: string;
   text: string;
   date: string;
@@ -439,17 +484,18 @@ export async function suggestionScope(tenantId: string, viewer: Viewer, opts: { 
 }
 
 /**
- * The record's owner: deal / contact owner, or for a prospect the holder of its
- * live claim, else its creator (so never someone who can't see the prospect).
- * Every scope query joins the same three tables (FROM_JOINS).
+ * The record's owner: deal / contact / company owner, or for a prospect the
+ * holder of its live claim, else its creator (so never someone who can't see
+ * the prospect). Every scope query joins the same four tables (FROM_JOINS).
  */
-const ownerExpr = sql`COALESCE(d.owner_id, c.owner_id,
+const ownerExpr = sql`COALESCE(d.owner_id, c.owner_id, co.owner_id,
   CASE WHEN p.claim_expires_at IS NULL OR p.claim_expires_at > now() THEN p.claimed_by END, p.created_by)`;
-const entityNameExpr = sql`COALESCE(d.name, NULLIF(TRIM(CONCAT_WS(' ', c.first_name, c.last_name)), ''), p.company_name)`;
+const entityNameExpr = sql`COALESCE(d.name, NULLIF(TRIM(CONCAT_WS(' ', c.first_name, c.last_name)), ''), co.name, p.company_name)`;
 const FROM_JOINS = sql`
       FROM ai_suggestions s
       LEFT JOIN deals d ON s.entity_type IN ('deal', 'lead') AND d.id = s.entity_id AND d.tenant_id = s.tenant_id
       LEFT JOIN contacts c ON s.entity_type = 'contact' AND c.id = s.entity_id AND c.tenant_id = s.tenant_id
+      LEFT JOIN companies co ON s.entity_type = 'company' AND co.id = s.entity_id AND co.tenant_id = s.tenant_id
       LEFT JOIN prospects p ON s.entity_type = 'prospect' AND p.id = s.entity_id AND p.tenant_id = s.tenant_id`;
 
 function scopeSql(scope: SuggestionScope) {
@@ -458,7 +504,11 @@ function scopeSql(scope: SuggestionScope) {
   return sql`${ownerExpr} IN (${sql.join(scope.userIds.map((u) => sql`${u}`), sql`, `)})`;
 }
 
-export type SuggestionRow = AiSuggestion & {
+/** The legacy field_update shape: field and evidenceQuote are non-null here (agent draft rows are not read by this pipeline). */
+export type SuggestionRow = Omit<AiSuggestion, 'field' | 'evidenceQuote' | 'suggestedValue'> & {
+  field: SuggestionField;
+  evidenceQuote: string;
+  suggestedValue: SuggestionValue;
   ownerId: string | null;
   dealId: string | null;
   entityName: string | null;
@@ -473,7 +523,11 @@ export async function listSuggestions(args: {
   statuses?: SuggestionStatus[];
   entity?: { type: 'deal' | 'contact' | 'prospect'; ids: string[] };
   limit?: number;
+  /** A specific agent, or 'none' for rows not written by an agent. */
+  agentKey?: AgentKey | 'none';
 }): Promise<SuggestionRow[]> {
+  const agentFilter =
+    args.agentKey === 'none' ? sql`AND s.agent_key IS NULL` : args.agentKey ? sql`AND s.agent_key = ${args.agentKey}` : sql``;
   const statuses = args.statuses ?? ['pending'];
   const entityFilter = args.entity?.ids.length
     ? sql`AND s.entity_id IN (${sql.join(args.entity.ids.map((i) => sql`${i}::uuid`), sql`, `)})`
@@ -486,8 +540,10 @@ export async function listSuggestions(args: {
       ${FROM_JOINS}
       WHERE s.tenant_id = ${args.scope.tenantId}::uuid
         AND s.status IN (${sql.join(statuses.map((x) => sql`${x}`), sql`, `)})
+        AND s.suggestion_type = 'field_update'
         AND ${scopeSql(args.scope)}
         ${entityFilter}
+        ${agentFilter}
       ORDER BY s.created_at DESC
       LIMIT ${args.limit ?? 200}
     `),
@@ -544,6 +600,15 @@ function toRow(r: Record<string, unknown>): SuggestionRow {
     decisionNote: (r.decision_note as string | null) ?? null,
     appliedValue: (r.applied_value ?? null) as SuggestionValue,
     liveValueAtDecision: (r.live_value_at_decision ?? null) as SuggestionValue,
+    agentKey: (r.agent_key as string | null) ?? null,
+    suggestionType: (r.suggestion_type ?? 'field_update') as SuggestionRow['suggestionType'],
+    targetEntityType: (r.target_entity_type as string | null) ?? null,
+    targetEntityId: (r.target_entity_id as string | null) ?? null,
+    payload: r.payload ?? null,
+    evidence: (r.evidence ?? []) as unknown[],
+    editedPayload: r.edited_payload ?? null,
+    reviewReasonCode: (r.review_reason_code ?? null) as SuggestionRow['reviewReasonCode'],
+    agentRunId: (r.agent_run_id as string | null) ?? null,
     ownerId: (r.owner_id_resolved as string | null) ?? null,
     dealId: (r.deal_id_resolved as string | null) ?? null,
     entityName: (r.entity_name as string | null) ?? null,
@@ -558,7 +623,7 @@ export async function countMyPending(tenantId: string, userId: string): Promise<
     tx.execute(sql`
       SELECT count(*)::int AS n
       ${FROM_JOINS}
-      WHERE s.tenant_id = ${tenantId}::uuid AND s.status = 'pending' AND ${ownerExpr} = ${userId}
+      WHERE s.tenant_id = ${tenantId}::uuid AND s.status = 'pending' AND s.suggestion_type = 'field_update' AND ${ownerExpr} = ${userId}
     `),
   )) as unknown as Array<{ n: number }>;
   return Number(rows[0]?.n ?? 0);
@@ -568,7 +633,7 @@ export async function countMyPending(tenantId: string, userId: string): Promise<
 
 export type ApplyResult = { ok: true } | { ok: false; message: string };
 export type ApplyContext = { tenantId: string; userId: string; role: MembershipRole; suggestion: SuggestionRow; value: SuggestionValue };
-export type Appliers = Record<SuggestionField, (ctx: ApplyContext) => Promise<ApplyResult>>;
+export type Appliers = Partial<Record<SuggestionField, (ctx: ApplyContext) => Promise<ApplyResult>>>;
 
 export type DecideInput = {
   tenantId: string;
@@ -661,7 +726,10 @@ export async function decideSuggestion(input: DecideInput, appliers: Appliers): 
   // Apply through the normal edit path, as this user.
   let applied: ApplyResult;
   try {
-    applied = await appliers[s.field]({ tenantId: input.tenantId, userId: input.viewer.userId, role: input.viewer.role, suggestion: s, value });
+    const applier = appliers[s.field];
+    applied = applier
+      ? await applier({ tenantId: input.tenantId, userId: input.viewer.userId, role: input.viewer.role, suggestion: s, value })
+      : { ok: false, message: 'This kind of suggestion cannot be applied yet.' };
   } catch (err) {
     captureError(err, { category: 'ai.suggestions.apply', retryable: false, fields: { suggestionId: s.id, field: s.field } });
     applied = { ok: false, message: 'Could not apply the change.' };
@@ -706,7 +774,7 @@ async function logDecision(
   await recordActivity(tx, {
     tenantId: s.tenantId,
     actorUserId: userId,
-    entityType: s.entityType === 'contact' || s.entityType === 'prospect' ? s.entityType : 'deal',
+    entityType: s.entityType === 'contact' || s.entityType === 'prospect' || s.entityType === 'company' ? s.entityType : 'deal',
     entityId: s.entityId,
     action: outcome === 'accepted' ? 'ai_suggestion_accepted' : outcome === 'rejected' ? 'ai_suggestion_rejected' : 'ai_suggestion_stale',
     metadata: {

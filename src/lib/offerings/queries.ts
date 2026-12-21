@@ -109,6 +109,13 @@ export async function listOfferingsWithUsage(
         sortOrder: offerings.sortOrder,
         createdAt: offerings.createdAt,
         updatedAt: offerings.updatedAt,
+        oneLiner: offerings.oneLiner,
+        targetPersonas: offerings.targetPersonas,
+        painPoints: offerings.painPoints,
+        approvedClaims: offerings.approvedClaims,
+        caseStudies: offerings.caseStudies,
+        bannedClaims: offerings.bannedClaims,
+        toneRules: offerings.toneRules,
         // Correlated count rather than a GROUP BY join: the catalog is
         // dozens of rows, so this is dozens of index probes on
         // deal_offerings_tenant_offering_idx, and it keeps offerings with

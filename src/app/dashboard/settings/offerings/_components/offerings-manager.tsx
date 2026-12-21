@@ -3,6 +3,7 @@
 import {
   ArrowDown,
   ArrowUp,
+  BookOpen,
   Check,
   Loader2,
   Pencil,
@@ -23,6 +24,7 @@ import {
 } from '@/lib/offerings/types';
 import { cn } from '@/lib/utils';
 
+import { OfferingLibraryEditor, type OfferingLibraryFields } from './offering-library-editor';
 import {
   createOfferingAction,
   reorderOfferingsAction,
@@ -32,7 +34,7 @@ import {
 } from '../actions';
 
 /** The subset of an offering this page renders. */
-export type OfferingListItem = {
+export type OfferingListItem = OfferingLibraryFields & {
   id: string;
   name: string;
   category: OfferingCategory;
@@ -81,6 +83,7 @@ export function OfferingsManager({
   const [category, setCategory] = useState<OfferingCategory>('product');
 
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [libraryId, setLibraryId] = useState<string | null>(null);
 
   function run(
     action: () => Promise<{ ok: boolean; message?: string }>,
@@ -259,7 +262,7 @@ export function OfferingsManager({
                   <li
                     key={o.id}
                     className={cn(
-                      'flex items-center gap-2 px-3 py-2',
+                      'flex flex-wrap items-center gap-2 px-3 py-2',
                       !o.active && 'bg-slate-50/70 dark:bg-[#111111]',
                     )}
                   >
@@ -329,6 +332,13 @@ export function OfferingsManager({
                             <ArrowDown className="h-3.5 w-3.5" aria-hidden />
                           </IconButton>
                           <IconButton
+                            label={`AI offer library for ${o.name}`}
+                            disabled={pending}
+                            onClick={() => setLibraryId(libraryId === o.id ? null : o.id)}
+                          >
+                            <BookOpen className="h-3.5 w-3.5" aria-hidden />
+                          </IconButton>
+                          <IconButton
                             label={`Edit ${o.name}`}
                             disabled={pending}
                             onClick={() => setEditingId(o.id)}
@@ -364,6 +374,18 @@ export function OfferingsManager({
                         </div>
                       </>
                     )}
+                    {libraryId === o.id ? (
+                      <div className="basis-full">
+                        <OfferingLibraryEditor
+                          id={o.id}
+                          initial={o}
+                          onDone={() => {
+                            setLibraryId(null);
+                            router.refresh();
+                          }}
+                        />
+                      </div>
+                    ) : null}
                   </li>
                 ))}
               </ul>

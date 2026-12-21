@@ -1,4 +1,5 @@
 import type { EmbeddedEntityType } from '@/db/schema';
+import type { AgentTrigger, ResearchEntityType } from '@/db/schema/ai-teammates';
 import type { DealStage } from '@/lib/deals/schema';
 
 /**
@@ -169,6 +170,24 @@ export type WorkflowEvents = {
   'crm/prospect.created': {
     tenantId: string;
     prospectId: string;
+  };
+  /** AI Teammates (0085): ask Vedaa to research a prospect, company or contact. */
+  'ai/vedaa.research_requested': {
+    tenantId: string;
+    entityType: ResearchEntityType;
+    entityId: string;
+    trigger: AgentTrigger;
+    /** User who asked (manual runs); null for system triggers. */
+    requestedBy: string | null;
+    /** Manual re-research only: the request minute (YYYY-MM-DDTHH:MM, UTC), so a deliberate re-run is not blocked by idempotency. */
+    nonce?: string;
+  };
+  /** Vedaa stored a new research card; Diyaa's first touch may run. */
+  'ai/vedaa.card_ready': {
+    tenantId: string;
+    cardId: string;
+    entityType: ResearchEntityType;
+    entityId: string;
   };
 };
 

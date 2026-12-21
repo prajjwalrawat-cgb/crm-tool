@@ -9,6 +9,7 @@ import { createTaskAction } from '@/app/dashboard/tasks/actions';
 import { calls, type FollowUpValue } from '@/db/schema';
 import { tenantTransaction } from '@/lib/db-context';
 
+import { companyAppliers } from '@/lib/ai-teammates/vedaa/appliers';
 import { prospectAppliers } from './prospect-appliers';
 import type { ApplyResult, Appliers } from './service';
 
@@ -99,4 +100,6 @@ export const defaultAppliers: Appliers = {
   },
   // Prospect enrichment fields (0079): updateProspect as the accepting user.
   ...prospectAppliers,
+  // AI Teammates company fields (0085).
+  ...companyAppliers,
 };

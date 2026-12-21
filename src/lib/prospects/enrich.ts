@@ -17,6 +17,7 @@ import {
   type ValidEnrichment,
 } from '@/lib/ai/suggestions/validate';
 import { tenantTransaction } from '@/lib/db-context';
+import { vedaaProspectDecision } from '@/lib/ai-teammates/vedaa/gate';
 import { captureError } from '@/lib/observability';
 import { isOfferingsEnabled } from '@/lib/offerings/queries';
 import { getOrgSettings } from '@/lib/org-settings/queries';
@@ -259,6 +260,11 @@ const GONE = 'Prospect was promoted or deleted.';
  * claim, so a re-delivered event is skipped; a failed run can be retried.
  */
 export async function enrichProspect(tenantId: string, prospectId: string, deps: EnrichDeps = {}): Promise<RunResult> {
+  // Vedaa's card supersedes this enrichment only when Vedaa will really take this prospect
+  // (same decision as the prospect.created fan-out). Sole caller: the prospect.created workflow.
+  if ((await vedaaProspectDecision(tenantId, prospectId)).take) {
+    return { status: 'skipped', reason: 'Vedaa handles enrichment for this workspace.' };
+  }
   const ps = await getProspectSettings(tenantId);
   if (!ps.enrichmentEnabled) return { status: 'skipped', reason: 'Prospect enrichment is turned off for this workspace.' };
   if (!ps.aiSuggestionsEnabled) return { status: 'skipped', reason: 'AI suggestions are turned off for this workspace.' };

@@ -11,7 +11,7 @@ const nextConfig: NextConfig = {
   // file tracing can't see. Server actions run in the invoking page's
   // function, so include the fonts in every route's trace.
   outputFileTracingIncludes: {
-    "/*": ["./public/fonts/quote/**/*.ttf"],
+    "/*": ["./public/fonts/quote/**/*.ttf", "./src/lib/ai-teammates/**/prompts/*.md"],
   },
   experimental: {
     serverActions: {

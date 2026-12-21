@@ -64,6 +64,15 @@ import {
   regenerateEmbedding,
   regenerateEmbeddingHandler,
 } from './regenerate-embedding';
+import {
+  vedaaOnLeadCreated,
+  vedaaOnLeadCreatedHandler,
+  vedaaOnProspectCreated,
+  vedaaOnProspectCreatedHandler,
+  vedaaRefreshDaily,
+  vedaaResearch,
+  vedaaResearchHandler,
+} from './ai-teammates';
 import { fieldRiskScan } from './field';
 import { focusDaily } from './focus';
 import { prospectEnrich, prospectEnrichHandler, prospectMaintenanceDaily } from './prospects';
@@ -96,6 +105,9 @@ registerLocalHandler('crm/call.summarized', (a) => suggestionsFromCallHandler(a)
 registerLocalHandler('crm/email.thread_summarized', (a) => suggestionsFromEmailHandler(a));
 registerLocalHandler('crm/report.backfill_requested', reportBackfillHandler);
 registerLocalHandler('crm/prospect.created', (a) => prospectEnrichHandler(a));
+registerLocalHandler('crm/prospect.created', (a) => vedaaOnProspectCreatedHandler(a));
+registerLocalHandler('crm/lead.created', (a) => vedaaOnLeadCreatedHandler(a));
+registerLocalHandler('ai/vedaa.research_requested', (a) => vedaaResearchHandler(a));
 
 export {
   callAiSummarize,
@@ -134,5 +146,9 @@ export {
   reportRollupRecent,
   staleDealsScan,
   teamMetricsMonthly,
+  vedaaOnLeadCreated,
+  vedaaOnProspectCreated,
+  vedaaRefreshDaily,
+  vedaaResearch,
   workflowRunsRetention,
 };

@@ -27,6 +27,7 @@ import {
   Shuffle,
   Kanban,
   MapPin,
+  Bot,
   type LucideIcon,
 } from 'lucide-react';
 import Link from 'next/link';
@@ -81,6 +82,7 @@ const ITEMS: readonly SettingsItem[] = [
   { href: '/dashboard/settings/email', label: 'Email', icon: Mail, group: 'Infrastructure', visibility: 'adminOnly' },
   { href: '/dashboard/settings/ai', label: 'AI', icon: Brain, visibility: 'adminOnly' },
   { href: '/dashboard/settings/ai-suggestions', label: 'AI suggestions', icon: Sparkles, visibility: 'adminOnly' },
+  { href: '/dashboard/settings/ai-teammates', label: 'AI Teammates', icon: Bot, visibility: 'adminOnly' },
   { href: '/dashboard/settings/prospects', label: 'Prospect board', icon: Kanban, visibility: 'adminOnly' },
   { href: '/dashboard/settings/focus', label: "Today's Focus", icon: Target, visibility: 'adminOnly' },
   { href: '/dashboard/settings/field', label: 'Field meetings', icon: MapPin, visibility: 'managerOrAdmin' },

@@ -13,6 +13,7 @@ import type { Teammate } from '@/lib/teammates/queries';
 
 import { CommentsThread } from '../../_components/comments-thread';
 import { Drawer } from '../../_components/drawer';
+import { VedaaResearchPanel } from '../../_components/vedaa-research-panel';
 import { SuggestionItem } from '../../suggestions/_components/suggestion-item';
 import { ClaimPanel } from './claim-panel';
 import { STAGE_LABELS } from './prospect-column';
@@ -168,6 +169,8 @@ export function ProspectDrawer({
         />
 
         {suggestions.length > 0 ? <ProspectSuggestions suggestions={suggestions} /> : null}
+
+        <VedaaResearchPanel key={`vedaa:${prospect.id}`} entityType="prospect" entityId={prospect.id} />
 
         <ClaimPanel
           key={prospect.id}
