@@ -549,6 +549,57 @@ async function sectionVedaa() {
   check('vedaa: unsourced hooks and field suggestions dropped', r4.card.personalisation_hooks.length === 0 && r4.card.field_suggestions.length === 0 && r4.dropped.personalisation_hooks === 1 && r4.dropped.field_suggestions === 1, r4.dropped);
 }
 
+async function sectionView() {
+  const { toSuggestionView, evidenceSources } = await import('../src/lib/ai/suggestions/view');
+  const base = {
+    id: 's1',
+    field: 'industry' as const,
+    entityType: 'prospect' as const,
+    entityId: 'e1',
+    entityName: 'Acme',
+    dealId: null,
+    currentValueAtSuggestion: null,
+    suggestedValue: 'Textiles',
+    evidenceQuote: 'we weave cloth',
+    confidence: 0.8,
+    sourceType: 'enrichment' as const,
+    sourceId: 'e1',
+    createdAt: new Date('2026-12-01T00:00:00Z'),
+    model: 'm',
+  };
+  const v = toSuggestionView({ ...base, agentKey: 'vedaa', evidence: [{ source_url: 'https://acme.in/about' }] });
+  check('vedaa view has agent and source', v.agent?.name === 'Vedaa' && v.agent.avatar === '/agents/vedaa.svg' && v.evidence[0]?.source_url === 'https://acme.in/about', v);
+
+  const legacy = toSuggestionView({ ...base, agentKey: null, evidence: [] });
+  const plain = toSuggestionView(base);
+  const rest: Record<string, unknown> = { ...legacy };
+  delete rest.agent;
+  delete rest.evidence;
+  check(
+    'legacy row unchanged',
+    legacy.agent === null &&
+      legacy.evidence.length === 0 &&
+      plain.agent === null &&
+      JSON.stringify(rest) ===
+        JSON.stringify({
+          id: 's1', field: 'industry', fieldLabel: 'Industry', entityType: 'prospect', entityId: 'e1', entityName: 'Acme',
+          entityHref: '/dashboard/prospects?p=e1', current: null, suggested: 'Textiles', quote: 'we weave cloth', confidence: 0.8,
+          sourceType: 'enrichment', sourceHref: null, createdAt: '2026-12-01T00:00:00.000Z', model: 'm', valueLabels: null, options: null,
+        }),
+    rest,
+  );
+  check('unknown agent key is not an agent', toSuggestionView({ ...base, agentKey: 'nobody' }).agent === null);
+  const srcs = evidenceSources([
+    { source_url: 'https://www.acme.in/about' },
+    { source_url: 'javascript:alert(1)' },
+    { source_url: 'not a url' },
+    { source_url: 'http://news.example.com/x' },
+    { source_url: 'https://www.acme.in/about' },
+    { quote: 'no url' },
+  ]);
+  check('sources: http(s) only, deduped, www stripped', srcs.length === 2 && srcs[0]!.host === 'acme.in' && srcs[1]!.host === 'news.example.com', srcs);
+}
+
 async function main() {
   const { AgentSettingsSchema } = await import('../src/lib/ai-teammates/core/settings');
   const c = await import('../src/lib/ai-teammates/core/constants');
@@ -596,6 +647,8 @@ async function main() {
   await sectionGuardrails();
 
   await sectionVedaa();
+
+  await sectionView();
 
   console.log(`ai-teammates: ${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);

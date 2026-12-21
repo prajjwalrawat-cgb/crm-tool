@@ -22,6 +22,7 @@ import {
   type SuggestionType,
   type SuggestionValue,
 } from '@/db/schema';
+import type { AgentKey } from '@/db/schema/ai-teammates';
 import { recordActivity } from '@/lib/activity/recorder';
 import { recordAiInvocation } from '@/lib/ai/audit';
 import { tenantTransaction, type DbExecutor } from '@/lib/db-context';
@@ -521,7 +522,11 @@ export async function listSuggestions(args: {
   statuses?: SuggestionStatus[];
   entity?: { type: 'deal' | 'contact' | 'prospect'; ids: string[] };
   limit?: number;
+  /** A specific agent, or 'none' for rows not written by an agent. */
+  agentKey?: AgentKey | 'none';
 }): Promise<SuggestionRow[]> {
+  const agentFilter =
+    args.agentKey === 'none' ? sql`AND s.agent_key IS NULL` : args.agentKey ? sql`AND s.agent_key = ${args.agentKey}` : sql``;
   const statuses = args.statuses ?? ['pending'];
   const entityFilter = args.entity?.ids.length
     ? sql`AND s.entity_id IN (${sql.join(args.entity.ids.map((i) => sql`${i}::uuid`), sql`, `)})`
@@ -534,8 +539,10 @@ export async function listSuggestions(args: {
       ${FROM_JOINS}
       WHERE s.tenant_id = ${args.scope.tenantId}::uuid
         AND s.status IN (${sql.join(statuses.map((x) => sql`${x}`), sql`, `)})
+        AND s.suggestion_type = 'field_update'
         AND ${scopeSql(args.scope)}
         ${entityFilter}
+        ${agentFilter}
       ORDER BY s.created_at DESC
       LIMIT ${args.limit ?? 200}
     `),
@@ -615,7 +622,7 @@ export async function countMyPending(tenantId: string, userId: string): Promise<
     tx.execute(sql`
       SELECT count(*)::int AS n
       ${FROM_JOINS}
-      WHERE s.tenant_id = ${tenantId}::uuid AND s.status = 'pending' AND ${ownerExpr} = ${userId}
+      WHERE s.tenant_id = ${tenantId}::uuid AND s.status = 'pending' AND s.suggestion_type = 'field_update' AND ${ownerExpr} = ${userId}
     `),
   )) as unknown as Array<{ n: number }>;
   return Number(rows[0]?.n ?? 0);

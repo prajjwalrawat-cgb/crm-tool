@@ -7,7 +7,7 @@ import { useState, useTransition } from 'react';
 import { toast } from 'sonner';
 
 import type { FollowUpValue, SuggestionValue } from '@/db/schema/ai-suggestions';
-import { formatSuggestionValue, type SuggestionView } from '@/lib/ai/suggestions/view';
+import { evidenceSources, formatSuggestionValue, type SuggestionView } from '@/lib/ai/suggestions/view';
 import { SIZE_BANDS } from '@/lib/prospects/rules';
 
 import { acceptSuggestion, editAndAcceptSuggestion, rejectSuggestion } from '../actions';
@@ -58,6 +58,7 @@ export function SuggestionItem({
     s.field === 'size_band' ? SIZE_BANDS.map((b) => ({ value: b, label: b })) : s.field === 'product_fit' ? (s.options ?? []) : null;
   const canEdit = !(s.field === 'product_fit' && (choices?.length ?? 0) === 0);
   const pct = Math.round(s.confidence * 100);
+  const webSources = s.agent ? evidenceSources(s.evidence) : [];
   const SourceIcon = s.sourceType === 'call' ? Phone : s.sourceType === 'email' ? Mail : Sparkles;
 
   if (done) {
@@ -76,6 +77,13 @@ export function SuggestionItem({
         ) : null}
         <Sparkles className="h-3.5 w-3.5 text-indigo-500" aria-hidden />
         <span className="font-semibold text-slate-800 dark:text-[#E4E4E7]">{s.fieldLabel}</span>
+        {s.agent ? (
+          <span className="inline-flex items-center gap-1 rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:bg-indigo-500/10 dark:text-indigo-300">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src={s.agent.avatar} alt="" className="h-3 w-3 rounded-full" />
+            {s.agent.name}
+          </span>
+        ) : null}
         {showEntity && s.entityName ? (
           <Link href={s.entityHref ?? '#'} className="text-slate-500 hover:underline">
             · {s.entityName}
@@ -95,12 +103,22 @@ export function SuggestionItem({
         <span className="font-medium">{formatSuggestionValue(s.field, s.suggested, s.valueLabels)}</span>
       </div>
 
-      <blockquote className="mt-1.5 border-l-2 border-indigo-200 pl-2 italic text-slate-600 dark:border-indigo-500/40 dark:text-[#A1A1AA]">
-        “{s.evidence}”
-      </blockquote>
+      {webSources.length > 0 ? (
+        <p className="mt-1.5 flex flex-wrap items-center gap-x-2 border-l-2 border-indigo-200 pl-2 text-slate-600 dark:border-indigo-500/40 dark:text-[#A1A1AA]">
+          {webSources.map((w) => (
+            <a key={w.href} href={w.href} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-0.5 text-indigo-600 hover:underline dark:text-indigo-300">
+              Source: {w.host} <ExternalLink className="h-2.5 w-2.5" aria-hidden />
+            </a>
+          ))}
+        </p>
+      ) : (
+        <blockquote className="mt-1.5 border-l-2 border-indigo-200 pl-2 italic text-slate-600 dark:border-indigo-500/40 dark:text-[#A1A1AA]">
+          “{s.quote}”
+        </blockquote>
+      )}
       <p className="mt-1 flex items-center gap-1 text-[11px] text-slate-400">
         <SourceIcon className="h-3 w-3" aria-hidden />
-        From {s.sourceType === 'call' ? 'a call' : s.sourceType === 'email' ? 'an email' : 'AI enrichment'}
+        {s.agent ? `By ${s.agent.name}` : `From ${s.sourceType === 'call' ? 'a call' : s.sourceType === 'email' ? 'an email' : 'AI enrichment'}`}
         {s.sourceHref ? (
           <Link href={s.sourceHref} className="inline-flex items-center gap-0.5 text-indigo-600 hover:underline dark:text-indigo-300">
             view <ExternalLink className="h-2.5 w-2.5" aria-hidden />

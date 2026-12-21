@@ -456,6 +456,35 @@ async function sectionSuggestions(ctx: Ctx) {
 
 }
 
+async function sectionQueue(ctx: Ctx) {
+  const { A, inTenant, s } = ctx;
+  const svc = await import('../src/lib/ai/suggestions/service');
+  const { runWithSystemContext } = await import('../src/lib/db-context');
+  const stamp = Date.now();
+  const owner = `user_q_${stamp}`;
+  const [p] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.prospects).values({ tenantId: A, companyName: `Q ${stamp}`, sourceTag: 'test', createdBy: owner }).returning());
+  const pid = (p as { id: string }).id;
+  const base = { tenantId: A, entityType: 'prospect' as const, entityId: pid, sourceType: 'agent' as const, confidence: 0.9, model: 'm' };
+  await inTenant(A, (tx) =>
+    tx.insert(s.aiSuggestions).values([
+      { ...base, field: 'industry', suggestedValue: 'Steel', evidenceQuote: 'q', sourceId: `q-legacy-${stamp}` },
+      { ...base, field: 'size_band', suggestedValue: '11-50', evidenceQuote: 'q', sourceId: `q-vedaa-${stamp}`, agentKey: 'vedaa', evidence: [{ source_url: 'https://acme.test' }] },
+      // A draft row: no field, no suggested value. Must never reach the field-based queue or the badge.
+      { ...base, field: null, suggestedValue: null, evidenceQuote: null, sourceId: `q-draft-${stamp}`, agentKey: 'diyaa', suggestionType: 'email_draft', payload: { subject: 'hi' } },
+    ]),
+  );
+  const scope = { tenantId: A, userIds: null };
+  const list = (agentKey?: 'vedaa' | 'none') => runWithSystemContext(A, () => svc.listSuggestions({ scope, entity: { type: 'prospect', ids: [pid] }, agentKey }));
+  const all = await list();
+  check('queue: list returns only field_update rows', all.length === 2 && all.every((r) => r.suggestionType === 'field_update' && r.field !== null), all.map((r) => r.suggestionType));
+  const ved = await list('vedaa');
+  check('queue: agent filter vedaa', ved.length === 1 && ved[0]!.agentKey === 'vedaa' && Array.isArray(ved[0]!.evidence) && ved[0]!.evidence.length === 1);
+  const none = await list('none');
+  check('queue: agent filter none', none.length === 1 && none[0]!.agentKey === null);
+  const badge = await runWithSystemContext(A, () => svc.countMyPending(A, owner));
+  check('queue: pending badge ignores non-field rows', badge === 2, badge);
+}
+
 async function sectionVedaa(ctx: Ctx) {
   const { A, B, db, inTenant, s } = ctx;
   const { runWithSystemContext } = await import('../src/lib/db-context');
@@ -991,6 +1020,7 @@ async function main() {
     await sectionContext(ctx);
     await sectionGuardrails(ctx);
     await sectionSuggestions(ctx);
+    await sectionQueue(ctx);
     await sectionVedaa(ctx);
     await sectionInngest(ctx);
     await sectionPanel(ctx);

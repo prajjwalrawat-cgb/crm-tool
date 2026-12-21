@@ -1,4 +1,11 @@
+import type { AgentKey } from '@/db/schema/ai-teammates';
 import type { FollowUpValue, SuggestionEntityType, SuggestionField, SuggestionSourceType, SuggestionValue } from '@/db/schema/ai-suggestions';
+
+// Type-only: erased at build, so this client-safe module does not pull in the server-only writer.
+import type { Evidence } from '@/lib/ai-teammates/core/suggestions';
+import { AGENT_DISPLAY } from '@/lib/ai-teammates/core/constants';
+
+export type { Evidence };
 
 export const FIELD_LABELS: Record<SuggestionField, string> = {
   stage: 'Stage',
@@ -33,7 +40,12 @@ export type SuggestionView = {
   entityHref: string | null;
   current: SuggestionValue;
   suggested: SuggestionValue;
-  evidence: string;
+  /** The legacy single quote (call / email / enrichment suggestions). */
+  quote: string;
+  /** Agent that wrote the row (Vedaa, Diyaa), or null for the call / email / enrichment pipeline. */
+  agent: { key: AgentKey; name: string; avatar: string } | null;
+  /** Structured evidence; Vedaa rows carry `source_url`. */
+  evidence: Evidence[];
   confidence: number;
   sourceType: SuggestionSourceType;
   sourceHref: string | null;
@@ -48,6 +60,32 @@ export type SuggestionView = {
 /** Below this, an item is collapsed by default. */
 export const LOW_CONFIDENCE = 0.6;
 
+function toAgent(key: string | null | undefined): SuggestionView['agent'] {
+  if (!key || !Object.prototype.hasOwnProperty.call(AGENT_DISPLAY, key)) return null;
+  const d = AGENT_DISPLAY[key as AgentKey];
+  return { key: key as AgentKey, name: d.name, avatar: d.avatar };
+}
+
+function toEvidence(v: unknown): Evidence[] {
+  return Array.isArray(v) ? v.filter((e): e is Evidence => typeof e === 'object' && e !== null && !Array.isArray(e)) : [];
+}
+
+/** "Source: <host>" links for evidence. Only http(s) URLs: evidence comes from the web. */
+export function evidenceSources(evidence: Evidence[]): Array<{ href: string; host: string }> {
+  const out: Array<{ href: string; host: string }> = [];
+  for (const e of evidence) {
+    if (typeof e.source_url !== 'string') continue;
+    try {
+      const u = new URL(e.source_url);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') continue;
+      if (!out.some((o) => o.href === u.href)) out.push({ href: u.href, host: u.hostname.replace(/^www\./, '') });
+    } catch {
+      /* not a URL: skip */
+    }
+  }
+  return out;
+}
+
 export function toSuggestionView(r: {
   id: string;
   field: SuggestionField;
@@ -58,6 +96,8 @@ export function toSuggestionView(r: {
   currentValueAtSuggestion: SuggestionValue;
   suggestedValue: SuggestionValue;
   evidenceQuote: string;
+  agentKey?: string | null;
+  evidence?: unknown[] | null;
   confidence: number;
   sourceType: SuggestionSourceType;
   sourceId: string;
@@ -85,7 +125,9 @@ export function toSuggestionView(r: {
     entityHref,
     current: r.currentValueAtSuggestion,
     suggested: r.suggestedValue,
-    evidence: r.evidenceQuote,
+    quote: r.evidenceQuote,
+    agent: toAgent(r.agentKey),
+    evidence: toEvidence(r.evidence),
     confidence: r.confidence,
     sourceType: r.sourceType,
     sourceHref,
