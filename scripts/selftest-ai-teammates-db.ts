@@ -527,6 +527,37 @@ async function sectionQueue(ctx: Ctx) {
   check('queue: agent filter none', none.length === 1 && none[0]!.agentKey === null);
   const badge = await runWithSystemContext(A, () => svc.countMyPending(A, owner));
   check('queue: pending badge ignores non-field rows', badge === 2, badge);
+
+  // ---- I2: company suggestions are scoped by the company owner (same reports_to rules as every other entity).
+  const rep1 = `rep_c1_${stamp}`;
+  const rep2 = `rep_c2_${stamp}`;
+  const mgr1 = `mgr_c1_${stamp}`;
+  const mgr2 = `mgr_c2_${stamp}`;
+  await inTenant(A, (tx) =>
+    tx.insert(s.memberships).values([
+      { tenantId: A, userId: mgr1, role: 'manager' },
+      { tenantId: A, userId: mgr2, role: 'manager' },
+      { tenantId: A, userId: rep1, role: 'member', reportsToUserId: mgr1 },
+      { tenantId: A, userId: rep2, role: 'member', reportsToUserId: mgr2 },
+    ]),
+  );
+  const coName = `Queue Co ${stamp}`;
+  const [qc] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.companies).values({ tenantId: A, name: coName, ownerId: rep1 }).returning());
+  await inTenant(A, (tx) =>
+    tx.insert(s.aiSuggestions).values({ tenantId: A, entityType: 'company', entityId: qc!.id, field: 'company_industry', suggestedValue: 'Pharma', evidenceQuote: 'we make drugs', sourceType: 'agent', sourceId: `q-co-${stamp}`, confidence: 0.9, model: 'agent:vedaa', agentKey: 'vedaa', evidence: [{ source_url: 'https://queue.test/about', quote: 'we make drugs' }] }),
+  );
+  const seen = async (userId: string, role: 'member' | 'manager', mineOnly = false) =>
+    runWithSystemContext(A, async () => {
+      const sc = await svc.suggestionScope(A, { userId, role }, { mineOnly });
+      return (await svc.listSuggestions({ scope: sc })).filter((r) => r.entityId === qc!.id);
+    });
+  const mine = await seen(rep1, 'member', true);
+  check('queue: company owner (rep) sees the company suggestion in "mine", with the company name', mine.length === 1 && mine[0]!.ownerId === rep1 && mine[0]!.entityName === coName, mine);
+  check('queue: company owner badge counts it', (await runWithSystemContext(A, () => svc.countMyPending(A, rep1))) === 1);
+  check('queue: an unrelated rep does not see it', (await seen(rep2, 'member')).length === 0 && (await seen(rep2, 'member', true)).length === 0);
+  check('queue: unrelated rep badge excludes it', (await runWithSystemContext(A, () => svc.countMyPending(A, rep2))) === 0);
+  check("queue: the owner's manager sees it (reports_to scope)", (await seen(mgr1, 'manager')).length === 1);
+  check('queue: a manager outside the reporting line does not', (await seen(mgr2, 'manager')).length === 0);
 }
 
 async function sectionVedaa(ctx: Ctx) {

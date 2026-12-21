@@ -484,17 +484,18 @@ export async function suggestionScope(tenantId: string, viewer: Viewer, opts: { 
 }
 
 /**
- * The record's owner: deal / contact owner, or for a prospect the holder of its
- * live claim, else its creator (so never someone who can't see the prospect).
- * Every scope query joins the same three tables (FROM_JOINS).
+ * The record's owner: deal / contact / company owner, or for a prospect the
+ * holder of its live claim, else its creator (so never someone who can't see
+ * the prospect). Every scope query joins the same four tables (FROM_JOINS).
  */
-const ownerExpr = sql`COALESCE(d.owner_id, c.owner_id,
+const ownerExpr = sql`COALESCE(d.owner_id, c.owner_id, co.owner_id,
   CASE WHEN p.claim_expires_at IS NULL OR p.claim_expires_at > now() THEN p.claimed_by END, p.created_by)`;
-const entityNameExpr = sql`COALESCE(d.name, NULLIF(TRIM(CONCAT_WS(' ', c.first_name, c.last_name)), ''), p.company_name)`;
+const entityNameExpr = sql`COALESCE(d.name, NULLIF(TRIM(CONCAT_WS(' ', c.first_name, c.last_name)), ''), co.name, p.company_name)`;
 const FROM_JOINS = sql`
       FROM ai_suggestions s
       LEFT JOIN deals d ON s.entity_type IN ('deal', 'lead') AND d.id = s.entity_id AND d.tenant_id = s.tenant_id
       LEFT JOIN contacts c ON s.entity_type = 'contact' AND c.id = s.entity_id AND c.tenant_id = s.tenant_id
+      LEFT JOIN companies co ON s.entity_type = 'company' AND co.id = s.entity_id AND co.tenant_id = s.tenant_id
       LEFT JOIN prospects p ON s.entity_type = 'prospect' AND p.id = s.entity_id AND p.tenant_id = s.tenant_id`;
 
 function scopeSql(scope: SuggestionScope) {

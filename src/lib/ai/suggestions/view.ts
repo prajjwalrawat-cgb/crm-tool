@@ -111,7 +111,9 @@ export function toSuggestionView(r: {
       ? `/dashboard/contacts/${r.entityId}`
       : r.entityType === 'prospect'
         ? `/dashboard/prospects?p=${r.entityId}`
-        : `/dashboard/deals/${r.entityId}`;
+        : r.entityType === 'company'
+          ? `/dashboard/companies/${r.entityId}`
+          : `/dashboard/deals/${r.entityId}`;
   let sourceHref: string | null = null;
   if (r.sourceType === 'call') sourceHref = r.dealId ? `/dashboard/deals/${r.dealId}#call-${r.sourceId}` : null;
   else if (r.sourceType === 'email') sourceHref = `/dashboard/communications/${r.sourceId.split(':')[0]}`;
