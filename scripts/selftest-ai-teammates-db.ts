@@ -469,13 +469,22 @@ async function sectionSuggestions(ctx: Ctx) {
   check('suggestions: autofill refuses an invalid value', (await autofillIfEmpty({ tenantId: A, suggestionId: sBad! })) === 'failed' && (await industryOf(pBad)) == null && (await row(sBad!)).status === 'pending');
 
   const [co2] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.companies).values({ tenantId: A, name: `SG Co2 ${stamp}` }).returning());
+  const { applyAgentFieldFill: applyAgentFieldFillEarly } = await import('../src/lib/ai-teammates/vedaa/appliers');
   const sDom = await inTenant(A, (tx) =>
     createSuggestion(tx, { tenantId: A, agent: 'vedaa', runId, type: 'field_update', entityType: 'company', entityId: co2!.id, field: 'company_domain', current: null, value: 'https://www.Acme-Test.com/about', evidence: ev, confidence: 0.9 }),
   );
   const domRes = await autofillIfEmpty({ tenantId: A, suggestionId: sDom! });
   const dom = ((await inTenant(A, (tx) => tx.execute(sql`SELECT domain FROM companies WHERE id = ${co2!.id}`))) as unknown as Array<{ domain: string | null }>)[0];
   const domAct = (await db.execute(sql`SELECT 1 FROM activity_logs WHERE tenant_id = ${A} AND entity_id = ${co2!.id} AND entity_type = 'company' AND action = 'agent_autofilled'`)) as unknown as unknown[];
-  check('suggestions: company autofill applies the normalised value', domRes === 'applied' && dom?.domain === 'acme-test.com' && (await row(sDom!)).appliedValue === 'acme-test.com' && domAct.length === 1, { domRes, dom });
+  check('suggestions: company_domain is never auto-filled (review only)', domRes === 'not_eligible' && dom?.domain == null && (await row(sDom!)).status === 'pending' && domAct.length === 0, { domRes, dom });
+  const fillDom = await inTenant(A, (tx) => applyAgentFieldFillEarly(tx, { tenantId: A, entityType: 'company', entityId: co2!.id, field: 'company_domain', value: 'evil.test' }));
+  check('suggestions: applyAgentFieldFill refuses company_domain', fillDom === 'unsupported', fillDom);
+  const sInd = await inTenant(A, (tx) =>
+    createSuggestion(tx, { tenantId: A, agent: 'vedaa', runId, type: 'field_update', entityType: 'company', entityId: co2!.id, field: 'company_industry', current: null, value: 'Pharma', evidence: ev, confidence: 0.9 }),
+  );
+  const indRes = await autofillIfEmpty({ tenantId: A, suggestionId: sInd! });
+  const ind = ((await inTenant(A, (tx) => tx.execute(sql`SELECT industry FROM companies WHERE id = ${co2!.id}`))) as unknown as Array<{ industry: string | null }>)[0];
+  check('suggestions: company_industry autofill still applies', indRes === 'applied' && ind?.industry === 'Pharma' && (await row(sInd!)).status === 'accepted', { indRes, ind });
 
   const { applyAgentFieldFill } = await import('../src/lib/ai-teammates/vedaa/appliers');
   const fill = (entityId: string, field: Parameters<typeof applyAgentFieldFill>[1]['field']) =>
@@ -715,7 +724,55 @@ async function sectionVedaa(ctx: Ctx) {
   const rF = await runVedaaResearch({ tenantId: A, target: { type: 'prospect', id: pF }, trigger: 'manual', deps: { create: cF.create, providers: providers(dom2), send } });
   const filled = (await db.execute(sql`SELECT industry FROM prospects WHERE id = ${pF}`)) as unknown as Array<{ industry: string | null }>;
   check('vedaa: auto-fill fills the empty field when opted in', rF.status === 'succeeded' && filled[0]?.industry === 'Steel', { rF, filled });
+
+  // ---- M3: a company run never auto-fills company_domain, even opted in at confidence 0.9
+  const domCo = `acme-codom-${stamp}.test`;
+  const [coD] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.companies).values({ tenantId: A, name: `Acme CoDom ${stamp}` }).returning());
+  const cD = stubCreate(domCo);
+  const rD = await runVedaaResearch({ tenantId: A, target: { type: 'company', id: coD!.id }, trigger: 'manual', deps: { create: cD.create, providers: providers(domCo), send } });
+  const coDRow = (await db.execute(sql`SELECT domain FROM companies WHERE id = ${coD!.id}`)) as unknown as Array<{ domain: string | null }>;
+  const coDSugg = (await db.execute(sql`SELECT status, suggested_value FROM ai_suggestions WHERE tenant_id = ${A} AND entity_id = ${coD!.id} AND field = 'company_domain'`)) as unknown as Array<{ status: string; suggested_value: unknown }>;
+  check('vedaa: company_domain is suggested for review, never auto-filled', rD.status === 'succeeded' && coDRow[0]?.domain == null && coDSugg.length === 1 && coDSugg[0]!.status === 'pending' && coDSugg[0]!.suggested_value === domCo, { rD, coDRow, coDSugg });
+
+  // ---- M1: AI switched off between the start of the run and the auto-fill -> no auto-fill
+  const domOff = `acme-gateoff-${stamp}.test`;
+  const pOffGate = await mkProspect(A, `Acme GateOff ${stamp}`, domOff);
+  const cOff = stubCreate(domOff);
+  const createThenSwitchOff = async (p: unknown) => {
+    await db.execute(sql`UPDATE organization_settings SET ai_enabled = false WHERE tenant_id = ${A}`);
+    return cOff.create(p);
+  };
+  const rOff = await runVedaaResearch({ tenantId: A, target: { type: 'prospect', id: pOffGate }, trigger: 'manual', deps: { create: createThenSwitchOff, providers: providers(domOff), send } });
+  await db.execute(sql`UPDATE organization_settings SET ai_enabled = true WHERE tenant_id = ${A}`);
+  const offInd = (await db.execute(sql`SELECT industry FROM prospects WHERE id = ${pOffGate}`)) as unknown as Array<{ industry: string | null }>;
+  const offSugg = (await db.execute(sql`SELECT status FROM ai_suggestions WHERE tenant_id = ${A} AND entity_id = ${pOffGate} AND field = 'industry'`)) as unknown as Array<{ status: string }>;
+  check('vedaa: gate turned off mid-run stops the auto-fill', rOff.status === 'succeeded' && cOff.calls.length === 1 && offInd[0]?.industry == null && offSugg.length === 1 && offSugg[0]!.status === 'pending', { rOff, offInd, offSugg });
   await runWithSystemContext(A, () => st.updateAgentSettings(A, 'vedaa', { settings: { autofillEmptyFields: false } }, 'user-1'));
+
+  // ---- M2: non-http(s) provider sources are dropped before storage and the prompt
+  const domHttp = `acme-http-${stamp}.test`;
+  const pHttp = await mkProspect(A, `Acme Http ${stamp}`, domHttp);
+  const cHttp = stubCreate(domHttp);
+  const badSources = [
+    {
+      id: 'stub-mixed',
+      gather: async () => ({
+        sources: [
+          { url: 'javascript:alert(1)', title: 'x', text: 'JSPAYLOAD', fetchedAt: new Date().toISOString(), kind: 'website' as const },
+          { url: 'ftp://files.test/a', title: 'f', text: 'FTPPAYLOAD', fetchedAt: new Date().toISOString(), kind: 'search' as const },
+          { url: site(domHttp), title: 'About', text: 'We make steel.', fetchedAt: new Date().toISOString(), kind: 'website' as const },
+        ],
+      }),
+    },
+  ];
+  const rHttp = await runVedaaResearch({ tenantId: A, target: { type: 'prospect', id: pHttp }, trigger: 'manual', deps: { create: cHttp.create, providers: badSources, send } });
+  const httpCard = (await db.execute(sql`SELECT sources FROM research_cards WHERE tenant_id = ${A} AND entity_id = ${pHttp}`)) as unknown as Array<{ sources: Array<{ url: string }> }>;
+  const httpPrompt = JSON.stringify((cHttp.calls[0] as { messages?: unknown })?.messages ?? '');
+  check(
+    'vedaa: non-http(s) sources dropped',
+    rHttp.status === 'succeeded' && httpCard[0]?.sources.length === 1 && httpCard[0].sources[0]!.url === site(domHttp) && !httpPrompt.includes('JSPAYLOAD') && !httpPrompt.includes('FTPPAYLOAD'),
+    { rHttp, httpCard },
+  );
 
   // ---- cost cap
   const pC = await mkProspect(A, `Acme Cap ${stamp}`, dom);

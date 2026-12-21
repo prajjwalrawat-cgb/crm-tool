@@ -13,7 +13,7 @@ import { captureError, logger } from '@/lib/observability';
 import { fastModel, reasoningModel, VEDAA_ACTOR, type Trigger } from '../core/constants';
 import { buildContext, type TimelineEvent } from '../core/context-builder';
 import { checkCap } from '../core/cost';
-import { bannedClaimHit, normaliseUrl, type OfferClaims } from '../core/guardrails';
+import { bannedClaimHit, isHttpUrl, normaliseUrl, type OfferClaims } from '../core/guardrails';
 import { callStructured, type LlmCreate, type LlmUsage } from '../core/llm';
 import { loadPrompt } from '../core/prompts';
 import { claimRun, contentHash, finishRun, idempotencyKey } from '../core/runs';
@@ -266,7 +266,8 @@ async function gatherAll(providers: ResearchProvider[], subject: ResearchSubject
         return;
       }
       for (const src of r.value.sources ?? []) {
-        if (!src?.url) continue;
+        // Only http(s) sources are stored or shown to the model (render paths re-check anyway).
+        if (!src?.url || !isHttpUrl(src.url)) continue;
         const key = normaliseUrl(src.url);
         const cur = byUrl.get(key);
         if (!cur || (cur.kind !== 'website' && src.kind === 'website')) byUrl.set(key, src);
@@ -528,9 +529,13 @@ async function research({ tenantId, target, trigger, nonce, deps = {} }: { tenan
     });
 
     // 11. Opt-in auto-fill of empty fields (confidence >= 0.8 is checked inside).
-    const { settings } = await getAgentSettings(tenantId, 'vedaa');
-    if (settings.autofillEmptyFields) {
-      for (const id of suggestionIds) await autofillIfEmpty({ tenantId, suggestionId: id });
+    // The step-1 gate is minutes old by now: re-check it right before writing, so
+    // turning AI or Vedaa off stops in-flight runs from filling records.
+    if (suggestionIds.length) {
+      const [gateNow, { settings }] = await Promise.all([agentActive(tenantId, 'vedaa', 'research', trigger), getAgentSettings(tenantId, 'vedaa')]);
+      if (gateNow.ok && settings.autofillEmptyFields) {
+        for (const id of suggestionIds) await autofillIfEmpty({ tenantId, suggestionId: id });
+      }
     }
 
     // 12 + 13.

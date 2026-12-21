@@ -33,7 +33,12 @@ export function makeCompanyAppliers(patch?: PatchCompany): Pick<Appliers, 'compa
 
 export const companyAppliers = makeCompanyAppliers();
 
-/** Whitelist of what an agent may auto-fill: table + column per (entity, field). Identifiers are never user input. */
+/**
+ * Whitelist of what an agent may auto-fill: table + column per (entity, field).
+ * Identifiers are never user input. company_domain is deliberately absent: the
+ * domain drives dedup and every later website fetch, so a poisoned web page
+ * must not be able to set it; it is only ever suggested for review.
+ */
 const FILL_TARGETS: Partial<Record<SuggestionEntityType, Partial<Record<SuggestionField, { table: string; column: string }>>>> = {
   prospect: {
     industry: { table: 'prospects', column: 'industry' },
@@ -41,9 +46,11 @@ const FILL_TARGETS: Partial<Record<SuggestionEntityType, Partial<Record<Suggesti
   },
   company: {
     company_industry: { table: 'companies', column: 'industry' },
-    company_domain: { table: 'companies', column: 'domain' },
   },
 };
+
+/** Fields an agent never auto-fills, whatever the confidence: review only. */
+export const NEVER_AUTOFILL: ReadonlySet<SuggestionField> = new Set<SuggestionField>(['company_domain']);
 
 export type FillResult = 'applied' | 'not_empty' | 'not_found' | 'unsupported';
 

@@ -15,7 +15,7 @@ import { validateFieldValue } from '@/lib/ai/suggestions/validate';
 import { runWithSystemContext, tenantTransaction } from '@/lib/db-context';
 import { captureError } from '@/lib/observability';
 
-import { applyAgentFieldFill } from '../vedaa/appliers';
+import { applyAgentFieldFill, NEVER_AUTOFILL } from '../vedaa/appliers';
 import { VEDAA_ACTOR, type AgentKey } from './constants';
 
 type Tx = Parameters<Parameters<typeof tenantTransaction>[0]>[0];
@@ -108,6 +108,8 @@ export async function autofillIfEmpty(args: {
           return 'not_eligible' as const;
         }
         if (!s.field || s.suggestedValue === null || typeof s.suggestedValue === 'object') return 'failed' as const;
+        // Review-only fields (company_domain): never auto-applied, the suggestion stays pending.
+        if (NEVER_AUTOFILL.has(s.field)) return 'not_eligible' as const;
         if (s.confidence < min) return 'low_confidence' as const;
         // Same validation (and normalisation) the human accept path applies.
         const checked = validateFieldValue(s.field, s.suggestedValue, { today: new Date().toISOString().slice(0, 10) });
