@@ -872,6 +872,12 @@ async function sectionPanel(ctx: Ctx) {
   const off1 = await load(R1, 'prospect', pr!.id);
   const offReq = await inA(() => panel.requestResearch(R1, { entityType: 'prospect', entityId: pr!.id }, { send, now: () => when }));
   check('panel: Vedaa off hides the panel and refuses requests', off1.enabled === false && offReq.ok === false && sent.length === 1, { off1, offReq });
+  // workspace AI off while Vedaa's own switch is on: hidden, and a request is refused
+  await runWithSystemContext(A, () => st.updateAgentSettings(A, 'vedaa', { enabled: true }, 'user-1'));
+  await db.execute(sql`UPDATE organization_settings SET ai_enabled = false WHERE tenant_id = ${A}`);
+  const wsOff = await load(R1, 'prospect', pr!.id);
+  const wsReq = await inA(() => panel.requestResearch(R1, { entityType: 'prospect', entityId: pr!.id }, { send, now: () => when }));
+  check('panel: workspace AI off hides the panel and refuses requests', wsOff.enabled === false && wsReq.ok === false && sent.length === 1, { wsOff, wsReq });
   const vxp = await runWithSystemContext(B, () => panel.loadPanel({ tenantId: B, userId: 'x', role: 'admin' }, { entityType: 'prospect', entityId: pr!.id }));
   check('panel: another tenant cannot see the prospect', vxp.card === null && vxp.enabled === false, vxp);
 }

@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { checkPermission } from '@/lib/auth-guard';
 import { runWithTenantContext } from '@/lib/db-context';
 import { requireMembership } from '@/lib/membership';
+import { captureError } from '@/lib/observability';
 import { requireTenant } from '@/lib/tenant';
 import {
   loadPanel,
@@ -35,7 +36,8 @@ export async function loadResearchPanel(input: unknown): Promise<PanelData> {
     const membership = await requireMembership();
     const user: PanelUser = { tenantId: tenant.id, userId: membership.userId, role: membership.role };
     return await runWithTenantContext({ tenantId: tenant.id, userId: user.userId }, () => loadPanel(user, parsed.data));
-  } catch {
+  } catch (err) {
+    captureError(err, { category: 'vedaa.panel.load' });
     return HIDDEN;
   }
 }
@@ -47,5 +49,10 @@ export async function requestResearch(input: unknown): Promise<{ ok: true } | { 
   const g = await checkPermission('manageProspects');
   if (!g.ok) return { ok: false, message: g.message };
   const user: PanelUser = { tenantId: g.tenant.id, userId: g.membership.userId, role: g.membership.role };
-  return await runWithTenantContext({ tenantId: user.tenantId, userId: user.userId }, () => requestPanelResearch(user, parsed.data));
+  try {
+    return await runWithTenantContext({ tenantId: user.tenantId, userId: user.userId }, () => requestPanelResearch(user, parsed.data));
+  } catch (err) {
+    captureError(err, { category: 'vedaa.panel.request' });
+    return { ok: false, message: 'Could not reach Vedaa just now. Try again in a moment.' };
+  }
 }

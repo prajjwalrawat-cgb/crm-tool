@@ -170,7 +170,7 @@ export function ProspectDrawer({
 
         {suggestions.length > 0 ? <ProspectSuggestions suggestions={suggestions} /> : null}
 
-        <VedaaResearchPanel key={prospect.id} entityType="prospect" entityId={prospect.id} />
+        <VedaaResearchPanel key={`vedaa:${prospect.id}`} entityType="prospect" entityId={prospect.id} />
 
         <ClaimPanel
           key={prospect.id}

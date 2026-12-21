@@ -13,7 +13,6 @@ import { sendWorkflowEvent } from '@/lib/inngest/send';
 import { getProspect } from '@/lib/prospects/queries';
 import { prospectScope } from '@/lib/prospects/visibility';
 
-import { getAgentSettings } from '../core/settings';
 import { vedaaWants } from './gate';
 import { latestCard } from './queries';
 import { ResearchCardSchema, type ResearchCard } from './schema';
@@ -65,7 +64,8 @@ const EMPTY = (enabled: boolean): PanelData => ({ enabled, card: null, running: 
 
 /** Call inside a tenant context. */
 export async function loadPanel(user: PanelUser, input: PanelInput): Promise<PanelData> {
-  const enabled = (await getAgentSettings(user.tenantId, 'vedaa')).enabled;
+  // The same gate a request goes through: both switches, plus the manual trigger and research skill.
+  const enabled = (await vedaaWants(user.tenantId, 'manual')).ok;
   if (!enabled || !UUID.test(input.entityId)) return EMPTY(enabled);
   const target = await resolveTarget(user, input);
   if (!target) return EMPTY(enabled);

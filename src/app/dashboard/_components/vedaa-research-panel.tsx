@@ -176,14 +176,14 @@ export function VedaaResearchPanel({ entityType, entityId }: { entityType: Panel
 
   useEffect(() => {
     let live = true;
-    void loadResearchPanel({ entityType, entityId }).then((next) => {
+    loadResearchPanel({ entityType, entityId }).then((next) => {
       if (!live) return;
       setData(next);
       if (next.running) {
         baseVersion.current = next.card?.version ?? null;
         setPollUntil(Date.now() + POLL_WINDOW_MS);
       }
-    });
+    }).catch(() => undefined);
     return () => {
       live = false;
     };
@@ -197,10 +197,12 @@ export function VedaaResearchPanel({ entityType, entityId }: { entityType: Panel
         setPollUntil(0);
         return;
       }
-      void refresh().then((next) => {
-        const fresh = (next.card?.version ?? null) !== baseVersion.current;
-        if (!next.running && fresh) setPollUntil(0);
-      });
+      refresh()
+        .then((next) => {
+          const fresh = (next.card?.version ?? null) !== baseVersion.current;
+          if (!next.running && fresh) setPollUntil(0);
+        })
+        .catch(() => undefined); // transient; the next tick retries
     }, POLL_MS);
     return () => clearInterval(timer);
   }, [pollUntil, refresh]);
@@ -213,8 +215,14 @@ export function VedaaResearchPanel({ entityType, entityId }: { entityType: Panel
   async function ask() {
     setPending(true);
     setMessage(null);
-    const r = await requestResearch({ entityType, entityId });
-    setPending(false);
+    let r: Awaited<ReturnType<typeof requestResearch>>;
+    try {
+      r = await requestResearch({ entityType, entityId });
+    } catch {
+      r = { ok: false, message: 'Could not reach Vedaa just now. Try again in a moment.' };
+    } finally {
+      setPending(false);
+    }
     if (!r.ok) {
       setMessage(r.message);
       return;
