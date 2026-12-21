@@ -74,6 +74,8 @@ export const agentRuns = pgTable(
     latencyMs: integer('latency_ms'),
     error: text('error'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    /** When the current attempt claimed the row (insert or re-claim); drives the stale-running check. */
+    claimedAt: timestamp('claimed_at', { withTimezone: true }).notNull().defaultNow(),
     finishedAt: timestamp('finished_at', { withTimezone: true }),
   },
   (t) => [

@@ -44,12 +44,16 @@ CREATE TABLE IF NOT EXISTS "agent_runs" (
   "latency_ms" integer,
   "error" text,
   "created_at" timestamptz NOT NULL DEFAULT now(),
+  "claimed_at" timestamptz NOT NULL DEFAULT now(),
   "finished_at" timestamptz,
   CONSTRAINT "agent_runs_agent_key_check" CHECK ("agent_key" IN ('vedaa', 'diyaa')),
   CONSTRAINT "agent_runs_skill_check" CHECK ("skill" IN ('research', 'enrich', 'outreach_draft', 'followup_draft', 'meeting_brief', 'deal_update')),
   CONSTRAINT "agent_runs_trigger_check" CHECK ("trigger" IN ('manual', 'lead_created', 'csv_import', 'call_transcribed', 'email_received', 'whatsapp_received', 'meeting_scheduled', 'meeting_completed', 'deal_idle', 'scheduled_refresh')),
   CONSTRAINT "agent_runs_status_check" CHECK ("status" IN ('queued', 'running', 'succeeded', 'failed', 'skipped'))
 );
+--> statement-breakpoint
+-- Databases that ran an earlier draft of this file lack claimed_at (no-op otherwise).
+ALTER TABLE "agent_runs" ADD COLUMN IF NOT EXISTS "claimed_at" timestamptz NOT NULL DEFAULT now();
 --> statement-breakpoint
 CREATE UNIQUE INDEX IF NOT EXISTS "agent_runs_tenant_idem_unique" ON "agent_runs" ("tenant_id", "idempotency_key");
 --> statement-breakpoint

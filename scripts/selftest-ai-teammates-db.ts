@@ -252,6 +252,50 @@ async function sectionRuns(ctx: Ctx) {
   const inv2 = (await db.execute(sql`SELECT 1 FROM ai_invocations WHERE tenant_id = ${A} AND metadata->>'agentRunId' = ${h1.runId}`)) as unknown as unknown[];
   const [skRow] = await inTenant<Array<typeof s.agentRuns.$inferSelect>>(A, (tx) => tx.select().from(s.agentRuns).where(sql`id = ${h1.runId}`));
   check('runs: skipped without usage records no invocation', inv2.length === 0 && skRow?.status === 'skipped' && skRow.skipReason === 'cap', { inv2, skRow });
+
+  // ---- I1: a stuck `running` row is re-claimed once its claim is older than STALE_RUN_MINUTES; a fresh one is not.
+  const { STALE_RUN_MINUTES } = await import('../src/lib/ai-teammates/core/constants');
+  const k5 = idempotencyKey('vedaa', 'research', entityId, `c5-${stamp}`);
+  const s1 = await inT(A, () => claimRun(args(A, k5)));
+  if (!s1.claimed) throw new Error('setup claim failed');
+  const fresh = await inT(A, () => claimRun(args(A, k5)));
+  check('runs: a fresh running row is not re-claimed', !fresh.claimed && fresh.status === 'running', fresh);
+  await db.execute(sql`UPDATE agent_runs SET claimed_at = now() - make_interval(mins => ${STALE_RUN_MINUTES + 1}) WHERE id = ${s1.runId}`);
+  const racers = await Promise.all([1, 2, 3].map(() => inT(A, () => claimRun(args(A, k5)))));
+  const staleWins = racers.filter((r) => r.claimed);
+  const [stRow] = await inTenant<Array<typeof s.agentRuns.$inferSelect>>(A, (tx) => tx.select().from(s.agentRuns).where(sql`id = ${s1.runId}`));
+  check(
+    'runs: a stale running row is re-claimed exactly once (concurrent claimers)',
+    staleWins.length === 1 && racers.every((r) => r.runId === s1.runId) && stRow?.status === 'running' && Date.now() - stRow.claimedAt.getTime() < 60_000,
+    { racers, stRow },
+  );
+  const after = await inT(A, () => claimRun(args(A, k5)));
+  check('runs: the re-claimed row is fresh again (not re-claimed a second time)', !after.claimed && after.status === 'running', after);
+  await db.execute(sql`UPDATE agent_runs SET claimed_at = now() - make_interval(mins => ${STALE_RUN_MINUTES - 1}) WHERE id = ${s1.runId}`);
+  const young = await inT(A, () => claimRun(args(A, k5)));
+  check('runs: a running row younger than the window is not re-claimed', !young.claimed, young);
+
+  // ---- I3: each attempt adds its spend; the cap sees every attempt.
+  const { spendTodayUsd } = await import('../src/lib/ai-teammates/core/cost');
+  const spend0 = await inT(A, () => spendTodayUsd(A));
+  const k6 = idempotencyKey('vedaa', 'research', entityId, `c6-${stamp}`);
+  const a1 = await inT(A, () => claimRun(args(A, k6)));
+  if (!a1.claimed) throw new Error('setup claim failed');
+  const u1 = { model: 'claude-sonnet-5-5', inputTokens: 100, outputTokens: 40, cacheReadTokens: 5, cacheWriteTokens: 0, webSearchUses: 1, latencyMs: 900, costUsd: 0.011 };
+  const u2 = { model: 'claude-sonnet-5-5', inputTokens: 300, outputTokens: 60, cacheReadTokens: 7, cacheWriteTokens: 0, webSearchUses: 2, latencyMs: 700, costUsd: 0.022 };
+  await inT(A, () => finishRun(A, a1.runId, { status: 'failed', error: 'invalid_output', usage: u1 }));
+  const a2 = await inT(A, () => claimRun(args(A, k6)));
+  const [midRow] = await inTenant<Array<typeof s.agentRuns.$inferSelect>>(A, (tx) => tx.select().from(s.agentRuns).where(sql`id = ${a1.runId}`));
+  check('runs: re-claim keeps the earlier attempt usage', a2.claimed && Number(midRow?.costUsd) === 0.011 && midRow?.inputTokens === 100, midRow);
+  await inT(A, () => finishRun(A, a1.runId, { status: 'succeeded', usage: u2 }));
+  const [accRow] = await inTenant<Array<typeof s.agentRuns.$inferSelect>>(A, (tx) => tx.select().from(s.agentRuns).where(sql`id = ${a1.runId}`));
+  const spend1 = await inT(A, () => spendTodayUsd(A));
+  check(
+    'runs: two attempts on one run accumulate cost and tokens',
+    Number(accRow?.costUsd) === 0.033 && accRow?.inputTokens === 400 && accRow.outputTokens === 100 && accRow.cacheReadTokens === 12 && accRow.webSearchUses === 3 && accRow.latencyMs === 700,
+    accRow,
+  );
+  check('runs: spendTodayUsd includes both attempts', Math.abs(spend1 - spend0 - 0.033) < 1e-9, { spend0, spend1 });
 }
 
 async function sectionContext(ctx: Ctx) {
@@ -879,6 +923,12 @@ async function sectionPanel(ctx: Ctx) {
   await db.execute(sql`INSERT INTO agent_runs (tenant_id, agent_key, skill, trigger, status, entity_type, entity_id, idempotency_key) VALUES (${A}, 'vedaa', 'research', 'manual', 'running', 'company', ${co!.id}, ${`panel-run-${stamp}`})`);
   const vr = await load(R2, 'deal', deal!.id);
   check('panel: running reflects a running agent_run on the company', vr.running === true, vr);
+  const { STALE_RUN_MINUTES } = await import('../src/lib/ai-teammates/core/constants');
+  await db.execute(sql`UPDATE agent_runs SET claimed_at = now() - make_interval(mins => ${STALE_RUN_MINUTES + 1}) WHERE tenant_id = ${A} AND idempotency_key = ${`panel-run-${stamp}`}`);
+  const vStale = await load(R2, 'deal', deal!.id);
+  const staleSent: unknown[] = [];
+  const staleReq = await inA(() => panel.requestResearch(R2, { entityType: 'company', entityId: co!.id }, { send: async (_n, d) => { staleSent.push(d); }, now: () => new Date() }));
+  check('panel: a stale running row is not "researching" and does not block a request', vStale.running === false && staleReq.ok === true && staleSent.length === 1, { vStale, staleReq });
 
   // requests
   const sent: Array<{ name: string; data: Record<string, unknown> }> = [];

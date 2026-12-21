@@ -1,6 +1,6 @@
 import 'server-only';
 
-import { and, eq } from 'drizzle-orm';
+import { and, eq, gte } from 'drizzle-orm';
 
 import type { MembershipRole } from '@/db/schema';
 import { agentRuns, offerings } from '@/db/schema';
@@ -13,6 +13,7 @@ import { sendWorkflowEvent } from '@/lib/inngest/send';
 import { getProspect } from '@/lib/prospects/queries';
 import { prospectScope } from '@/lib/prospects/visibility';
 
+import { staleClaimCutoff } from '../core/runs';
 import { vedaaWants } from './gate';
 import { latestCard } from './queries';
 import { ResearchCardSchema, type ResearchCard } from './schema';
@@ -83,6 +84,8 @@ export async function loadPanel(user: PanelUser, input: PanelInput): Promise<Pan
             eq(agentRuns.entityType, target.type),
             eq(agentRuns.entityId, target.id),
             eq(agentRuns.status, 'running'),
+            // A claim older than STALE_RUN_MINUTES is a dead run (claimRun re-claims it): not "researching".
+            gte(agentRuns.claimedAt, staleClaimCutoff()),
           ),
         )
         .limit(1),

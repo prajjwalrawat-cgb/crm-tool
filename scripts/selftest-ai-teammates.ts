@@ -16,7 +16,7 @@ function check(name: string, ok: boolean, detail?: unknown) {
 
 async function sectionLlm() {
   const { z } = await import('zod');
-  const { callStructured } = await import('../src/lib/ai-teammates/core/llm');
+  const { callStructured, LLM_TIMEOUT_MS } = await import('../src/lib/ai-teammates/core/llm');
   const { costUsd } = await import('../src/lib/ai-teammates/core/cost');
   type Msg = import('@anthropic-ai/sdk').default.Message;
   type Params = import('@anthropic-ai/sdk').default.MessageCreateParamsNonStreaming;
@@ -97,6 +97,21 @@ async function sectionLlm() {
   const cw = stub([msg('{"x":1}', { stop: 'model_context_window_exceeded' })]);
   const rcw = await callStructured({ ...base, create: cw.create });
   check('llm: context window exceeded not parsed', cw.calls.length === 1 && !rcw.ok && rcw.error === 'max_tokens' && rcw.retryable === false, rcw);
+
+  // I1: every Claude call carries the SDK per-request timeout and one shared deadline signal.
+  type Opts = import('@anthropic-ai/sdk').default.RequestOptions;
+  const seenOpts: Array<Opts | undefined> = [];
+  const answers = [msg('{"x":"no"}'), msg('{"x":3}')];
+  const to = await callStructured({ ...base, create: async (_p: Params, o?: Opts) => { seenOpts.push(o); return answers[seenOpts.length - 1]!; } });
+  check(
+    'llm: request timeout + shared deadline signal on every call',
+    to.ok && LLM_TIMEOUT_MS === 150_000 && seenOpts.length === 2 && seenOpts.every((o) => o?.timeout === LLM_TIMEOUT_MS && o.signal instanceof AbortSignal) &&
+      seenOpts[0]!.signal === seenOpts[1]!.signal && (seenOpts[0]!.headers as Record<string, string>)['anthropic-beta'] !== undefined,
+    seenOpts.map((o) => ({ timeout: o?.timeout })),
+  );
+  const ab = await callStructured({ ...base, create: async () => { throw new Error('socket hang up'); } });
+  check('llm: a non-API failure stays retryable', !ab.ok && ab.error === 'api_error' && ab.retryable === true, ab);
+  check('llm: timeout fits the step budget (90s providers + LLM < 300s)', 90_000 + LLM_TIMEOUT_MS <= 240_000);
 }
 
 async function sectionPrompts() {

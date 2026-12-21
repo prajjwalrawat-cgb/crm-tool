@@ -9,6 +9,14 @@ import { answerText } from '@/lib/prospects/import/parse';
 import { costUsd } from './cost';
 
 const FALLBACK_BETA = 'server-side-fallback-2026-07-01';
+/**
+ * Wall-clock budget for one callStructured (both the first call and the
+ * validation retry, including SDK retries). Vedaa's research step runs inside
+ * an Inngest function with maxDuration 300s and spends up to 90s on providers
+ * first: 90s + 150s leaves ~60s for context, DB writes and finishRun.
+ */
+export const LLM_TIMEOUT_MS = 150_000;
+
 /** Haiku has no server-side refusal fallback. */
 const supportsServerFallback = (model: string) => !model.startsWith('claude-haiku');
 
@@ -69,6 +77,10 @@ export async function callStructured<T>(args: {
   const format: Anthropic.JSONOutputFormat = { type: 'json_schema', schema: zodOutputFormat(args.schema).schema };
   const messages: Anthropic.MessageParam[] = [{ role: 'user', content: args.user }];
 
+  // `timeout` is the SDK's per-request option, but it stops at the response
+  // headers; the shared deadline signal also bounds the streamed body and any
+  // SDK retries, across both attempts.
+  const deadline = AbortSignal.timeout(LLM_TIMEOUT_MS);
   const counts = zeroCounts();
   let model = args.model; // reported label only
   let cost = 0; // each call priced by the requested model
@@ -92,7 +104,8 @@ export async function callStructured<T>(args: {
       ...(args.tools && { tools: args.tools }),
       ...(fallback && { fallbacks: 'default' as const }),
     } as Anthropic.MessageCreateParamsNonStreaming;
-    return create(params, fallback ? { headers: { 'anthropic-beta': FALLBACK_BETA } } : {});
+    const opts: Anthropic.RequestOptions = { timeout: LLM_TIMEOUT_MS, signal: deadline };
+    return create(params, fallback ? { ...opts, headers: { 'anthropic-beta': FALLBACK_BETA } } : opts);
   };
 
   let raw: Anthropic.Message | undefined;
@@ -101,6 +114,8 @@ export async function callStructured<T>(args: {
     try {
       res = await call();
     } catch (err) {
+      // Our deadline fired (the SDK reports it as a user abort): a timeout, so retryable.
+      if (deadline.aborted) return fail('api_error', true, `Claude call timed out after ${LLM_TIMEOUT_MS / 1000}s`);
       const busy =
         err instanceof Anthropic.RateLimitError || err instanceof Anthropic.InternalServerError || err instanceof Anthropic.APIConnectionError;
       const retryable = busy || !(err instanceof Anthropic.APIError);

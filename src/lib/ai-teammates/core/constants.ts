@@ -11,6 +11,14 @@ export type Skill = AgentSkill;
 export const TRIGGERS = AGENT_TRIGGERS;
 export type Trigger = AgentTrigger;
 
+/**
+ * A `running` agent_run whose claim is older than this is treated as dead (a
+ * crash, deploy or timeout never closed it): claimRun may re-claim it and the
+ * panel stops showing "researching". Well above the longest possible step
+ * (Inngest maxDuration 300s).
+ */
+export const STALE_RUN_MINUTES = 10;
+
 export const VEDAA_ACTOR = 'agent:vedaa';
 export const DIYAA_ACTOR = 'agent:diyaa';
 

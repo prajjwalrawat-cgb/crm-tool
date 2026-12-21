@@ -2,14 +2,14 @@ import 'server-only';
 
 import { createHash } from 'node:crypto';
 
-import { and, eq } from 'drizzle-orm';
+import { and, eq, lt, or, sql } from 'drizzle-orm';
 
 import { agentRuns } from '@/db/schema/ai-teammates';
 import { recordAiInvocation } from '@/lib/ai/audit';
 import { tenantTransaction } from '@/lib/db-context';
 import { captureError } from '@/lib/observability';
 
-import type { AgentKey, Skill, Trigger } from './constants';
+import { STALE_RUN_MINUTES, type AgentKey, type Skill, type Trigger } from './constants';
 import type { LlmUsage } from './llm';
 
 /** JSON with object keys sorted at every level, so equal data hashes equal. */
@@ -45,11 +45,19 @@ export type ClaimArgs = {
 
 export type ClaimResult = { claimed: true; runId: string } | { claimed: false; runId: string; status: string };
 
+/** SQL: a claim older than STALE_RUN_MINUTES. */
+export const staleClaimCutoff = () => sql`now() - make_interval(mins => ${STALE_RUN_MINUTES})`;
+
 /**
  * Claim one run for an idempotency key. Exactly one concurrent caller wins
- * (INSERT ... ON CONFLICT DO NOTHING). A previous attempt that ended `failed`
- * is re-claimed (same row, back to `running`); any other existing status means
- * the work is already running or done. Call inside a tenant context.
+ * (INSERT ... ON CONFLICT DO NOTHING). A previous attempt that ended `failed`,
+ * or one still `running` whose claim is older than STALE_RUN_MINUTES (it
+ * crashed or timed out without closing the row), is re-claimed: same row,
+ * back to `running` with a fresh claimed_at, in one conditional UPDATE so two
+ * claimers cannot both win (the loser re-checks the WHERE against the updated
+ * row and matches nothing). Any other existing status means the work is
+ * already running or done. Usage columns are kept: finishRun adds each
+ * attempt's spend to them. Call inside a tenant context.
  */
 export async function claimRun(args: ClaimArgs): Promise<ClaimResult> {
   return tenantTransaction(async (tx) => {
@@ -69,11 +77,17 @@ export async function claimRun(args: ClaimArgs): Promise<ClaimResult> {
       .returning({ id: agentRuns.id });
     if (inserted[0]) return { claimed: true as const, runId: inserted[0].id };
 
-    // Compare-and-set: only one caller can flip failed -> running.
+    // Compare-and-set: only one caller can flip failed (or stale running) -> running.
     const retried = await tx
       .update(agentRuns)
-      .set({ status: 'running', error: null, skipReason: null, finishedAt: null, trigger: args.trigger })
-      .where(and(eq(agentRuns.tenantId, args.tenantId), eq(agentRuns.idempotencyKey, args.key), eq(agentRuns.status, 'failed')))
+      .set({ status: 'running', error: null, skipReason: null, finishedAt: null, trigger: args.trigger, claimedAt: sql`now()` })
+      .where(
+        and(
+          eq(agentRuns.tenantId, args.tenantId),
+          eq(agentRuns.idempotencyKey, args.key),
+          or(eq(agentRuns.status, 'failed'), and(eq(agentRuns.status, 'running'), lt(agentRuns.claimedAt, staleClaimCutoff()))),
+        ),
+      )
       .returning({ id: agentRuns.id });
     if (retried[0]) return { claimed: true as const, runId: retried[0].id };
 
@@ -96,8 +110,11 @@ export type FinishPatch = {
 
 /**
  * Close a run. Writes usage and prompt version to agent_runs and, when a Claude
- * call was made (usage given), one `agent` row in ai_invocations. The audit
- * write never fails the run. Call inside a tenant context.
+ * call was made (usage given), one `agent` row in ai_invocations. Tokens, web
+ * searches and cost are ADDED to the row, so a re-claimed run keeps every
+ * attempt's spend and the daily cap (sum of cost_usd) sees all of it; model and
+ * latency describe the latest attempt. The audit write never fails the run.
+ * Call inside a tenant context.
  */
 export async function finishRun(tenantId: string, runId: string, patch: FinishPatch): Promise<void> {
   const u = patch.usage;
@@ -113,11 +130,11 @@ export async function finishRun(tenantId: string, runId: string, patch: FinishPa
         ...(u
           ? {
               model: u.model,
-              inputTokens: u.inputTokens,
-              outputTokens: u.outputTokens,
-              cacheReadTokens: u.cacheReadTokens,
-              webSearchUses: u.webSearchUses,
-              costUsd: u.costUsd.toFixed(6),
+              inputTokens: sql`${agentRuns.inputTokens} + ${u.inputTokens}`,
+              outputTokens: sql`${agentRuns.outputTokens} + ${u.outputTokens}`,
+              cacheReadTokens: sql`${agentRuns.cacheReadTokens} + ${u.cacheReadTokens}`,
+              webSearchUses: sql`${agentRuns.webSearchUses} + ${u.webSearchUses}`,
+              costUsd: sql`${agentRuns.costUsd} + ${u.costUsd.toFixed(6)}::numeric`,
               latencyMs: u.latencyMs,
             }
           : {}),
