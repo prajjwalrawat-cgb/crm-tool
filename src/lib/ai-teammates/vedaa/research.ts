@@ -368,11 +368,11 @@ function planSuggestions(card: ResearchCard, facts: Facts, target: ResearchTarge
 
 // ---------- the run ----------
 
-export async function runVedaaResearch(args: { tenantId: string; target: ResearchTarget; trigger: Trigger; deps?: ResearchDeps }): Promise<ResearchResult> {
+export async function runVedaaResearch(args: { tenantId: string; target: ResearchTarget; trigger: Trigger; nonce?: string; deps?: ResearchDeps }): Promise<ResearchResult> {
   return runWithSystemContext(args.tenantId, () => research(args));
 }
 
-async function research({ tenantId, target, trigger, deps = {} }: { tenantId: string; target: ResearchTarget; trigger: Trigger; deps?: ResearchDeps }): Promise<ResearchResult> {
+async function research({ tenantId, target, trigger, nonce, deps = {} }: { tenantId: string; target: ResearchTarget; trigger: Trigger; nonce?: string; deps?: ResearchDeps }): Promise<ResearchResult> {
   const now = deps.now ?? (() => new Date());
   const t0 = Date.now();
 
@@ -393,7 +393,10 @@ async function research({ tenantId, target, trigger, deps = {} }: { tenantId: st
   const latest = await latestCardMeta(tenantId, target);
   const startedAt = now();
   const refreshOf = !latest ? 0 : latest.staleAfter && latest.staleAfter > startedAt ? latest.version - 1 : latest.version;
-  const hash = contentHash([target.type, facts.subject, facts.current, refreshOf]);
+  // A manual request carries its request minute, so a deliberate re-research on unchanged data still runs.
+  const hashParts: unknown[] = [target.type, facts.subject, facts.current, refreshOf];
+  if (trigger === 'manual' && nonce) hashParts.push(nonce);
+  const hash = contentHash(hashParts);
   const key = idempotencyKey('vedaa', 'research', target.id, hash);
   const claim = await claimRun({ tenantId, agent: 'vedaa', skill: 'research', trigger, entityType: target.type, entityId: target.id, key });
   if (!claim.claimed) return { status: 'skipped', runId: claim.runId, reason: `already_ran:${claim.status}` };

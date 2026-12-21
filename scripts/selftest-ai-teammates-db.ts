@@ -581,6 +581,22 @@ async function sectionVedaa(ctx: Ctx) {
   const cards2 = (await db.execute(sql`SELECT 1 FROM research_cards WHERE tenant_id = ${A} AND entity_id = ${pA}`)) as unknown as unknown[];
   check('vedaa: rerun with no new data is idempotent', r2.status === 'skipped' && cards2.length === 1 && c1.calls.length === 1 && sends.length === 1, { r2, n: cards2.length, calls: c1.calls.length });
 
+
+  // ---- manual re-research nonce: different minute reruns on unchanged data, same minute does not
+  const dN1 = `acme-nonce-${stamp}.test`;
+  const pNo = await mkProspect(A, `Acme Nonce ${stamp}`, dN1);
+  const cNo = stubCreate(dN1);
+  const nonceRun = (nonce?: string) =>
+    runVedaaResearch({ tenantId: A, target: { type: 'prospect', id: pNo }, trigger: 'manual', nonce, deps: { create: cNo.create, providers: providers(dN1), send } });
+  const n1 = await nonceRun('2026-12-07T10:00');
+  const n1b = await nonceRun('2026-12-07T10:00');
+  const n2 = await nonceRun('2026-12-07T10:01');
+  check(
+    'vedaa: manual nonce - different nonces both run, same nonce runs once',
+    n1.status === 'succeeded' && n1b.status === 'skipped' && n2.status === 'succeeded' && cNo.calls.length === 2,
+    { n1, n1b, n2, calls: cNo.calls.length },
+  );
+
   // ---- disabled agent (tenant B has no vedaa settings)
   const pB = await mkProspect(B, `Acme B ${stamp}`, dom);
   const cB = stubCreate(dom);
@@ -778,6 +794,88 @@ async function sectionInngest(ctx: Ctx) {
   else process.env.AGENT_DAILY_COST_CAP_USD = prevCap;
 }
 
+
+async function sectionPanel(ctx: Ctx) {
+  const { A, B, db, inTenant, s } = ctx;
+  const { runWithSystemContext } = await import('../src/lib/db-context');
+  const st = await import('../src/lib/ai-teammates/core/settings');
+  const panel = await import('../src/lib/ai-teammates/vedaa/panel');
+  const stamp = Date.now();
+  await db.execute(sql`INSERT INTO organization_settings (tenant_id) VALUES (${A}) ON CONFLICT (tenant_id) DO NOTHING`);
+  await db.execute(sql`UPDATE organization_settings SET ai_enabled = true WHERE tenant_id = ${A}`);
+  await runWithSystemContext(A, () =>
+    st.updateAgentSettings(A, 'vedaa', { enabled: true, settings: { skills: { research: { enabled: true } }, triggers: { manual: true }, dailyCostCapUsd: 5 } }, 'user-1'),
+  );
+  const [off] = await inTenant<Array<{ id: string }>>(A, (tx) =>
+    tx.insert(s.offerings).values({ tenantId: A, name: `Panel Pumps ${stamp}`, category: 'product' }).returning(),
+  );
+  const R1 = { tenantId: A, userId: `r1-${stamp}`, role: 'member' as const };
+  const R2 = { tenantId: A, userId: `r2-${stamp}`, role: 'member' as const };
+  const MGR = { tenantId: A, userId: `m-${stamp}`, role: 'admin' as const };
+
+  const [pr] = await inTenant<Array<{ id: string }>>(A, (tx) =>
+    tx.insert(s.prospects).values({ tenantId: A, companyName: `Panel Co ${stamp}`, domain: `panel-${stamp}.test`, sourceTag: 'test', createdBy: R1.userId }).returning(),
+  );
+  const [co] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.companies).values({ tenantId: A, name: `Panel Acct ${stamp}` }).returning());
+  const [deal] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.deals).values({ tenantId: A, name: `Panel Deal ${stamp}`, companyId: co!.id } as never).returning());
+  const [dealNo] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.deals).values({ tenantId: A, name: `Panel NoCo ${stamp}` } as never).returning());
+  const card = {
+    company: { name: 'Panel', domain: null, summary: 'Makes pumps', industry: null, sub_industry: null, size_band: null, hq: null, locations: [] },
+    signals: [], pain_hypotheses: [],
+    offer_fit: [{ offer_key: off!.id, fit_score: 80, rationale: 'x' }],
+    icp_score: 66, icp_reasons: ['fits'], personalisation_hooks: [],
+    recommended_first_touch: { channel: 'email', angle: 'a' }, field_suggestions: [], open_questions: [], confidence: 0.5,
+  };
+  const putCard = (type: 'prospect' | 'company', id: string) =>
+    db.execute(sql`INSERT INTO research_cards (tenant_id, entity_type, entity_id, version, card, icp_score) VALUES (${A}, ${type}, ${id}, 1, ${JSON.stringify(card)}::jsonb, 66)`);
+  await putCard('prospect', pr!.id);
+  await putCard('company', co!.id);
+
+  const inA = <T,>(fn: () => Promise<T>) => runWithSystemContext(A, fn);
+  const load = (who: { tenantId: string; userId: string; role: 'member' | 'admin' }, entityType: 'prospect' | 'company' | 'deal', entityId: string) => inA(() => panel.loadPanel(who, { entityType, entityId }));
+
+  const v1 = await load(R1, 'prospect', pr!.id);
+  const v2 = await load(R2, 'prospect', pr!.id);
+  const vm = await load(MGR, 'prospect', pr!.id);
+  check('panel load respects prospect visibility', v1.enabled && v1.card?.icpScore === 66 && v1.card.version === 1 && v2.card === null && v2.running === false && vm.card?.icpScore === 66, { v1, v2, vm });
+  check('panel: offer_key mapped to offering name', v1.card?.offerNames[off!.id] === `Panel Pumps ${stamp}`, v1.card?.offerNames);
+
+  const vc = await load(R2, 'company', co!.id);
+  const vd = await load(R2, 'deal', deal!.id);
+  const vdn = await load(R2, 'deal', dealNo!.id);
+  check('panel: company and deal read the company card; deal without company has none', vc.card?.icpScore === 66 && vd.card?.icpScore === 66 && vdn.card === null, { vc, vd, vdn });
+  const vx = await runWithSystemContext(B, () => panel.loadPanel({ tenantId: B, userId: 'x', role: 'admin' }, { entityType: 'company', entityId: co!.id }));
+  check('panel: another tenant cannot see the company card', vx.card === null, vx);
+
+  await db.execute(sql`INSERT INTO agent_runs (tenant_id, agent_key, skill, trigger, status, entity_type, entity_id, idempotency_key) VALUES (${A}, 'vedaa', 'research', 'manual', 'running', 'company', ${co!.id}, ${`panel-run-${stamp}`})`);
+  const vr = await load(R2, 'deal', deal!.id);
+  check('panel: running reflects a running agent_run on the company', vr.running === true, vr);
+
+  // requests
+  const sent: Array<{ name: string; data: Record<string, unknown> }> = [];
+  const send = async (name: string, data: Record<string, unknown>) => { sent.push({ name, data }); };
+  const when = new Date('2026-12-07T10:15:42.000Z');
+  const denied = await inA(() => panel.requestResearch(R2, { entityType: 'prospect', entityId: pr!.id }, { send, now: () => when }));
+  check('panel: request on an invisible prospect is refused and sends nothing', denied.ok === false && sent.length === 0, { denied, sent });
+  const noCo = await inA(() => panel.requestResearch(MGR, { entityType: 'deal', entityId: dealNo!.id }, { send, now: () => when }));
+  check('panel: request on a deal without a company is refused', noCo.ok === false && sent.length === 0, noCo);
+  await db.execute(sql`UPDATE agent_runs SET status = 'succeeded' WHERE tenant_id = ${A} AND idempotency_key = ${`panel-run-${stamp}`}`);
+  const okDeal = await inA(() => panel.requestResearch(R2, { entityType: 'deal', entityId: deal!.id }, { send, now: () => when }));
+  const d0 = sent[0]?.data;
+  check(
+    'panel: deal request targets the company with a manual trigger and a minute nonce',
+    okDeal.ok === true && sent.length === 1 && sent[0]!.name === 'ai/vedaa.research_requested' && d0?.entityType === 'company' && d0.entityId === co!.id &&
+      d0.trigger === 'manual' && d0.requestedBy === R2.userId && d0.tenantId === A && d0.nonce === '2026-12-07T10:15',
+    { okDeal, sent },
+  );
+  await runWithSystemContext(A, () => st.updateAgentSettings(A, 'vedaa', { enabled: false }, 'user-1'));
+  const off1 = await load(R1, 'prospect', pr!.id);
+  const offReq = await inA(() => panel.requestResearch(R1, { entityType: 'prospect', entityId: pr!.id }, { send, now: () => when }));
+  check('panel: Vedaa off hides the panel and refuses requests', off1.enabled === false && offReq.ok === false && sent.length === 1, { off1, offReq });
+  const vxp = await runWithSystemContext(B, () => panel.loadPanel({ tenantId: B, userId: 'x', role: 'admin' }, { entityType: 'prospect', entityId: pr!.id }));
+  check('panel: another tenant cannot see the prospect', vxp.card === null && vxp.enabled === false, vxp);
+}
+
 async function main() {
   const { db, client } = await import('../src/db/index');
   const s = await import('../src/db/schema');
@@ -802,6 +900,7 @@ async function main() {
     await sectionSuggestions(ctx);
     await sectionVedaa(ctx);
     await sectionInngest(ctx);
+    await sectionPanel(ctx);
   } catch (err) {
     check('selftest crashed', false, String(err));
   } finally {

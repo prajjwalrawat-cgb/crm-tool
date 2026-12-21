@@ -179,6 +179,8 @@ export type WorkflowEvents = {
     trigger: AgentTrigger;
     /** User who asked (manual runs); null for system triggers. */
     requestedBy: string | null;
+    /** Manual re-research only: the request minute (YYYY-MM-DDTHH:MM, UTC), so a deliberate re-run is not blocked by idempotency. */
+    nonce?: string;
   };
   /** Vedaa stored a new research card; Diyaa's first touch may run. */
   'ai/vedaa.card_ready': {

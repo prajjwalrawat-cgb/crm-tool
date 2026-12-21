@@ -40,11 +40,11 @@ const sendRequest: SendResearchRequested = (name, data) =>
  * retries it; skipped, succeeded and non-retryable failures return normally.
  */
 export async function vedaaResearchHandler(args: { event: { data: ResearchRequested }; step: LocalStepAPI }) {
-  const { tenantId, entityType, entityId, trigger } = args.event.data;
+  const { tenantId, entityType, entityId, trigger, nonce } = args.event.data;
   return await runWithTrace({ origin: 'workflow', name: 'vedaa-research' }, async () => {
     const r = await args.step.run('research', async () => {
       const res = await runWithSystemContext(tenantId, () =>
-        runVedaaResearch({ tenantId, target: { type: entityType, id: entityId }, trigger, deps: testDeps?.research }),
+        runVedaaResearch({ tenantId, target: { type: entityType, id: entityId }, trigger, nonce, deps: testDeps?.research }),
       );
       if (res.status === 'failed' && res.retryable) {
         incr('vedaa.research.run', 1, { status: 'retry' });
