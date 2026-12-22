@@ -119,7 +119,7 @@ async function main() {
   check('DraftOutputSchema accepts a good draft', sch.DraftOutputSchema.safeParse(good).success);
   check('DraftOutputSchema rejects a bad date format', !sch.DraftOutputSchema.safeParse({ ...good, next_step: { text: 'x', date: '30/12/2026' } }).success);
   check('ClassifyOutputSchema: label enum + nullable date', sch.ClassifyOutputSchema.safeParse({ label: 'ooo', confidence: 0.9, return_date: null, reasoning: 'auto reply' }).success && !sch.ClassifyOutputSchema.safeParse({ label: 'maybe', confidence: 0.9, return_date: null, reasoning: '' }).success);
-  check('prompts load with version 1', loadPrompt('diyaa/prompts/draft.md').version === 'diyaa-draft@1' && loadPrompt('diyaa/prompts/classify.md').version === 'diyaa-classify@1');
+  check('prompts load with current versions', loadPrompt('diyaa/prompts/draft.md').version === 'diyaa-draft@2' && loadPrompt('diyaa/prompts/classify.md').version === 'diyaa-classify@1');
   console.log(`diyaa: ${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
 }

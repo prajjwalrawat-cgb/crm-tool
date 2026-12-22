@@ -242,6 +242,249 @@ async function sectionHookReuse(ctx: Ctx) {
   check('hook reuse (null company, no prospect) -> false', (await call(null, 'pros hook', 'dave@pros.com')) === false);
 }
 
+async function sectionDraft(ctx: Ctx) {
+  const { A, inTenant, s, db } = ctx;
+  const { runWithSystemContext } = await import('../src/lib/db-context');
+  const st = await import('../src/lib/ai-teammates/core/settings');
+  const { buildContext } = await import('../src/lib/ai-teammates/core/context-builder');
+  const { runDiyaaDraft } = await import('../src/lib/ai-teammates/diyaa/draft');
+  type Msg = import('@anthropic-ai/sdk').default.Message;
+  type Req = Parameters<typeof runDiyaaDraft>[0];
+
+  const stamp = Date.now();
+  const prevSecret = process.env.UNSUBSCRIBE_SECRET;
+  process.env.UNSUBSCRIBE_SECRET = 'selftest-unsubscribe-secret';
+  await db.execute(sql`INSERT INTO organization_settings (tenant_id) VALUES (${A}) ON CONFLICT (tenant_id) DO NOTHING`);
+  await db.execute(sql`UPDATE organization_settings SET ai_enabled = true WHERE tenant_id = ${A}`);
+  const setCap = (cap: number) => runWithSystemContext(A, () => st.updateAgentSettings(A, 'vedaa', { settings: { dailyCostCapUsd: cap } }, 'selftest'));
+  const setDiyaa = (patch: Parameters<typeof st.updateAgentSettings>[2]) => runWithSystemContext(A, () => st.updateAgentSettings(A, 'diyaa', patch, 'selftest'));
+  await setCap(5);
+  await setDiyaa({
+    enabled: true,
+    settings: {
+      skills: { followup_draft: { enabled: true }, outreach_draft: { enabled: true } },
+      triggers: { call_transcribed: true, email_received: true, deal_idle: true, lead_created: true },
+      firstTouchEnabled: true,
+    },
+  });
+
+  const owner = `zz_diy_owner_${stamp}`;
+  await db.insert(s.users).values({ id: owner, email: `${owner}@example.test`, firstName: 'Asha', lastName: 'Rao' });
+  try {
+    const [co] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.companies).values({ tenantId: A, name: `Draft Co ${stamp}` } as never).returning());
+    await inTenant(A, (tx) => tx.insert(s.offerings).values({ tenantId: A, name: `Draft Pipes ${stamp}`, category: 'product', oneLiner: 'Pipes', bannedClaims: ['guaranteed savings'], approvedClaims: [{ claim: 'ISO certified', proof: '', source: '' }] }));
+    const mkContact = async (email: string | null, first = 'Ravi') =>
+      (await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.contacts).values({ tenantId: A, companyId: co!.id, firstName: first, lastName: 'K', email }).returning()))[0]!.id;
+    const mkDeal = async (opts: { stage?: string; primary?: string | null } = {}) => {
+      const [d] = await inTenant<Array<{ id: string }>>(A, (tx) =>
+        tx.insert(s.deals).values({ tenantId: A, name: `Draft deal ${Math.random().toString(36).slice(2, 8)}`, stage: (opts.stage ?? 'proposal') as never, companyId: co!.id, ownerId: owner, expectedCloseDate: '2027-03-31', ...(opts.stage === 'lost' && { lostReason: 'Price' }) } as never).returning(),
+      );
+      if (opts.primary) await inTenant(A, (tx) => tx.insert(s.dealContacts).values({ tenantId: A, dealId: d!.id, contactId: opts.primary!, isPrimary: true }));
+      return d!.id;
+    };
+    const mkCall = async (dealId: string, contactId: string | null) =>
+      (await inTenant<Array<{ id: string }>>(A, (tx) =>
+        tx
+          .insert(s.calls)
+          .values({ tenantId: A, provider: 'mock', providerCallId: `diy-${Math.random()}`, direction: 'outbound', userId: owner, leadId: dealId, contactId, fromNumber: '+919800000001', toNumber: '+919811122233', status: 'completed', notes: 'Discussed a pipe order for the new plant.', startedAt: new Date() } as never)
+          .returning(),
+      ))[0]!.id;
+    const mkInbound = async (dealId: string, sender: string, subject: string) =>
+      (await inTenant<Array<{ id: string }>>(A, (tx) =>
+        tx
+          .insert(s.emailMessages)
+          .values({ tenantId: A, actorUserId: owner, provider: 'gmail', direction: 'inbound', status: 'received', subject, textBody: 'Can you send the price list?', sender, toRecipients: [`${owner}@example.test`], entityType: 'deal', entityId: dealId })
+          .returning(),
+      ))[0]!.id;
+
+    const tomorrow = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10);
+    const firstEventId = (p: unknown) => {
+      const user = String(((p as { messages: Array<{ content: unknown }> }).messages[0]?.content) ?? '');
+      return /\[((?:call|deal|note|email|prospect|stage_change):[0-9a-f-]{36})\]/.exec(user)?.[1] ?? null;
+    };
+    const draftJson = (p: unknown, mode: 'cited' | 'uncited' | 'banned') =>
+      JSON.stringify({
+        subject: 'Following up on our call',
+        body: mode === 'banned' ? 'Our pipes come with guaranteed savings for your plant.' : 'Thanks for the call today. Happy to share the pipe specs for the new plant.',
+        claims: [mode === 'uncited' ? { text: 'You are opening a new plant.' } : { text: 'We discussed a pipe order.', event_id: firstEventId(p) ?? 'none' }],
+        about_us: [],
+        hook: null,
+        cta: 'Can we talk on Friday?',
+        next_step: { text: 'Call to confirm specs', date: tomorrow },
+        reasoning: 'Follow-up on the call.',
+        confidence: 0.8,
+      });
+    const stub = (modes: Array<'cited' | 'uncited' | 'banned'>) => {
+      const calls: unknown[] = [];
+      const create = async (p: unknown) => {
+        calls.push(p);
+        const mode = modes[Math.min(calls.length - 1, modes.length - 1)]!;
+        return {
+          id: 'm', type: 'message', role: 'assistant', model: 'stub-sonnet', stop_reason: 'end_turn',
+          content: [{ type: 'text', text: draftJson(p, mode) }],
+          usage: { input_tokens: 1000, output_tokens: 300, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, server_tool_use: null },
+        } as unknown as Msg;
+      };
+      return { calls, create };
+    };
+    const run = (req: Omit<Req, 'tenantId'>) => runDiyaaDraft({ tenantId: A, ...req } as Req);
+    type SugRow = { id: string; status: string; agent_key: string; suggestion_type: string; entity_type: string; payload: Record<string, any>; evidence: Array<Record<string, string>> }; // eslint-disable-line @typescript-eslint/no-explicit-any
+    const suggestionsFor = async (entityId: string) =>
+      (await db.execute(sql`SELECT id, status, agent_key, suggestion_type, entity_type, payload, evidence FROM ai_suggestions WHERE tenant_id = ${A} AND entity_id = ${entityId} ORDER BY created_at`)) as unknown as SugRow[];
+    const runsFor = async (entityId: string) =>
+      (await db.execute(sql`SELECT id, status, skip_reason, trigger, prompt_version FROM agent_runs WHERE tenant_id = ${A} AND entity_id = ${entityId} AND agent_key = 'diyaa'`)) as unknown as Array<{ id: string; status: string; skip_reason: string | null; trigger: string; prompt_version: string | null }>;
+
+    // ---- post_call happy path
+    const alice = await mkContact(' Alice@Acme.test ', 'Alice');
+    const d1 = await mkDeal({ primary: alice });
+    const call1 = await mkCall(d1, alice);
+    const c1 = stub(['cited']);
+    const r1 = await run({ kind: 'post_call', entityType: 'deal', entityId: d1, sourceRef: call1, deps: { create: c1.create } });
+    const ctxIds = new Set((await runWithSystemContext(A, () => buildContext(A, { type: 'deal', id: d1 }))).events.map((e) => e.eventId));
+    const s1 = await suggestionsFor(d1);
+    const p1 = s1[0]?.payload;
+    const acts1 = (await db.execute(sql`SELECT actor_user_id, metadata FROM activity_logs WHERE tenant_id = ${A} AND entity_id = ${d1} AND action = 'agent_drafted'`)) as unknown as Array<{ actor_user_id: string | null; metadata: Record<string, unknown> }>;
+    const runs1 = await runsFor(d1);
+    check(
+      'draft: post_call creates one email_draft with cited_event_ids within context ids and one dated next_step',
+      r1.status === 'succeeded' && !!r1.suggestionId && s1.length === 1 && s1[0]!.agent_key === 'diyaa' && s1[0]!.suggestion_type === 'email_draft' && s1[0]!.status === 'pending' &&
+        p1?.kind === 'post_call' && p1.to?.email === 'alice@acme.test' && p1.to?.contactId === alice && p1.dealId === d1 && p1.companyId === co!.id &&
+        Array.isArray(p1.cited_event_ids) && p1.cited_event_ids.length > 0 && p1.cited_event_ids.every((id: string) => ctxIds.has(id)) &&
+        /^\d{4}-\d{2}-\d{2}$/.test(p1.next_step?.date ?? '') && !!p1.next_step?.text &&
+        s1[0]!.evidence.length === 1 && s1[0]!.evidence[0]!.event_id === p1.cited_event_ids[0] && s1[0]!.evidence[0]!.quote === 'We discussed a pipe order.',
+      { r1, s1, ctx: [...ctxIds] },
+    );
+    check(
+      'draft: activity agent_drafted (actor null, metadata actor agent:diyaa) and run succeeded with trigger + prompt version',
+      acts1.length === 1 && acts1[0]!.actor_user_id === null && acts1[0]!.metadata.actor === 'agent:diyaa' && acts1[0]!.metadata.kind === 'post_call' && acts1[0]!.metadata.suggestionId === r1.suggestionId &&
+        runs1.length === 1 && runs1[0]!.status === 'succeeded' && runs1[0]!.trigger === 'call_transcribed' && runs1[0]!.prompt_version === 'diyaa-draft@2',
+      { acts1, runs1 },
+    );
+    const sent1 = JSON.stringify((c1.calls[0] as { messages?: unknown })?.messages ?? '');
+    check('draft: user message carries the sender name and no recipient address', sent1.includes('Asha Rao') && !sent1.includes('alice@acme.test'), sent1.slice(0, 400));
+
+    // ---- idempotent
+    const r1b = await run({ kind: 'post_call', entityType: 'deal', entityId: d1, sourceRef: call1, deps: { create: c1.create } });
+    check('draft: same request twice -> one run, one suggestion', r1b.status === 'skipped' && (await runsFor(d1)).length === 1 && (await suggestionsFor(d1)).length === 1 && c1.calls.length === 1, { r1b });
+
+    // ---- reply supersedes
+    const e1 = await mkInbound(d1, 'Alice@Acme.test', 'Pipe specs');
+    const rA = await run({ kind: 'reply', entityType: 'deal', entityId: d1, sourceRef: e1, classification: { label: 'interested', confidence: 0.9 }, deps: { create: stub(['cited']).create } });
+    const e2 = await mkInbound(d1, 'alice@acme.test', 'Re: Pipe specs');
+    const rB = await run({ kind: 'reply', entityType: 'deal', entityId: d1, sourceRef: e2, classification: { label: 'meeting_request', confidence: 0.8 }, deps: { create: stub(['cited']).create } });
+    const sR = await suggestionsFor(d1);
+    const byId = (id?: string) => sR.find((x) => x.id === id);
+    check(
+      'draft: a newer reply request supersedes the older pending draft',
+      rA.status === 'succeeded' && rB.status === 'succeeded' && byId(rA.suggestionId)?.status === 'superseded' && byId(rB.suggestionId)?.status === 'pending' &&
+        byId(r1.suggestionId)?.status === 'superseded' && sR.filter((x) => x.status === 'pending').length === 1,
+      { rA, rB, sR: sR.map((x) => [x.id, x.status]) },
+    );
+    const pB = byId(rB.suggestionId)?.payload;
+    check(
+      'draft: reply payload carries inReplyToEmailId, classification and a Re: subject',
+      pB?.kind === 'reply' && pB.inReplyToEmailId === e2 && pB.classification?.label === 'meeting_request' && pB.subject === 'Re: Pipe specs' && byId(rA.suggestionId)?.payload.subject === 'Re: Pipe specs',
+      pB,
+    );
+
+    // ---- closed deal
+    const bob = await mkContact('bob@acme.test', 'Bob');
+    const dWon = await mkDeal({ stage: 'lost', primary: bob });
+    const rWon = await run({ kind: 'idle', entityType: 'deal', entityId: dWon, sourceRef: new Date().toISOString(), deps: { create: stub(['cited']).create } });
+    check('draft: closed deal -> skipped deal_closed', rWon.status === 'skipped' && rWon.reason === 'deal_closed', rWon);
+
+    // ---- no recipient
+    const noMail = await mkContact(null, 'Nomail');
+    const dNo = await mkDeal();
+    const callNo = await mkCall(dNo, noMail);
+    const cNo = stub(['cited']);
+    const rNo = await run({ kind: 'post_call', entityType: 'deal', entityId: dNo, sourceRef: callNo, deps: { create: cNo.create } });
+    check('draft: contact without email and no primary -> no_recipient', rNo.status === 'skipped' && rNo.reason === 'no_recipient' && cNo.calls.length === 0, rNo);
+
+    // ---- suppressed
+    const carol = await mkContact('carol@acme.test', 'Carol');
+    const dSup = await mkDeal({ primary: carol });
+    await inTenant(A, (tx) => tx.insert(s.emailSuppressions).values({ tenantId: A, email: 'carol@acme.test', reason: 'unsubscribe', source: 'link' }));
+    const cSup = stub(['cited']);
+    const rSup = await run({ kind: 'idle', entityType: 'deal', entityId: dSup, sourceRef: new Date().toISOString(), deps: { create: cSup.create } });
+    check('draft: suppressed recipient -> skipped suppressed, no LLM call', rSup.status === 'skipped' && rSup.reason === 'suppressed' && cSup.calls.length === 0, rSup);
+
+    // ---- cost cap
+    const dave = await mkContact('dave@acme.test', 'Dave');
+    const dCap = await mkDeal({ primary: dave });
+    await setCap(0.5);
+    const [spend] = await inTenant<Array<{ id: string }>>(A, (tx) =>
+      tx.insert(s.agentRuns).values({ tenantId: A, agentKey: 'vedaa', skill: 'research', trigger: 'manual', idempotencyKey: `diy-spend-${stamp}`, status: 'succeeded', costUsd: '0.5' }).returning(),
+    );
+    const cCap = stub(['cited']);
+    const rCap = await run({ kind: 'idle', entityType: 'deal', entityId: dCap, sourceRef: new Date().toISOString(), deps: { create: cCap.create } });
+    await db.execute(sql`DELETE FROM agent_runs WHERE id = ${spend!.id}`);
+    await setCap(5);
+    check('draft: cap reached -> cost_cap', rCap.status === 'skipped' && rCap.reason === 'cost_cap' && cCap.calls.length === 0, rCap);
+
+    // ---- unsourced twice
+    const erin = await mkContact('erin@acme.test', 'Erin');
+    const dUn = await mkDeal({ primary: erin });
+    const cUn = stub(['uncited', 'uncited']);
+    const rUn = await run({ kind: 'idle', entityType: 'deal', entityId: dUn, sourceRef: `idle-${stamp}`, deps: { create: cUn.create } });
+    check('draft: uncited claim twice -> skipped unsourced_claims after exactly 2 calls', rUn.status === 'skipped' && rUn.reason === 'unsourced_claims' && cUn.calls.length === 2 && (await suggestionsFor(dUn)).length === 0, { rUn, n: cUn.calls.length });
+
+    // ---- uncited then cited
+    const fay = await mkContact('fay@acme.test', 'Fay');
+    const dFix = await mkDeal({ primary: fay });
+    const cFix = stub(['uncited', 'cited']);
+    const rFix = await run({ kind: 'idle', entityType: 'deal', entityId: dFix, sourceRef: `idle-${stamp}`, deps: { create: cFix.create } });
+    const retryUser = JSON.stringify((cFix.calls[1] as { messages?: unknown })?.messages ?? '');
+    check('draft: uncited then cited -> succeeded after 2 calls, errors fed back', rFix.status === 'succeeded' && cFix.calls.length === 2 && retryUser.includes('claim 1 has no event_id or source_url'), { rFix, n: cFix.calls.length });
+
+    // ---- banned
+    const gus = await mkContact('gus@acme.test', 'Gus');
+    const dBan = await mkDeal({ primary: gus });
+    const cBan = stub(['banned']);
+    const rBan = await run({ kind: 'idle', entityType: 'deal', entityId: dBan, sourceRef: `idle-${stamp}`, deps: { create: cBan.create } });
+    check('draft: banned claim -> banned_claim after 1 call', rBan.status === 'skipped' && rBan.reason === 'banned_claim' && cBan.calls.length === 1, { rBan, n: cBan.calls.length });
+
+    // ---- first touch
+    const mkProspect = async () =>
+      (await inTenant<Array<{ id: string }>>(A, (tx) =>
+        tx.insert(s.prospects).values({ tenantId: A, companyName: `FT Pros ${Math.random()}`, sourceTag: 'test', contactName: 'Hari P', contactEmail: ' Hari@Pros.test ', createdBy: owner } as never).returning(),
+      ))[0]!.id;
+    const pFt = await mkProspect();
+    await setDiyaa({ settings: { firstTouchEnabled: false } });
+    const rOff = await run({ kind: 'first_touch', entityType: 'prospect', entityId: pFt, sourceRef: null, deps: { create: stub(['cited']).create } });
+    await setDiyaa({ settings: { firstTouchEnabled: true } });
+    check('draft: first_touch with firstTouchEnabled false -> first_touch_off', rOff.status === 'skipped' && rOff.reason === 'first_touch_off', rOff);
+    delete process.env.UNSUBSCRIBE_SECRET;
+    const rNs = await run({ kind: 'first_touch', entityType: 'prospect', entityId: pFt, sourceRef: null, deps: { create: stub(['cited']).create } });
+    process.env.UNSUBSCRIBE_SECRET = 'selftest-unsubscribe-secret';
+    check('draft: first_touch without UNSUBSCRIBE_SECRET -> no_unsubscribe_secret', rNs.status === 'skipped' && rNs.reason === 'no_unsubscribe_secret', rNs);
+    const rFt = await run({ kind: 'first_touch', entityType: 'prospect', entityId: pFt, sourceRef: null, deps: { create: stub(['cited']).create } });
+    const sFt = await suggestionsFor(pFt);
+    const pFtp = sFt[0]?.payload;
+    const runsFt = await runsFor(pFt);
+    check(
+      'draft: first_touch on a prospect -> entity prospect, contactId null, prospectId set',
+      rFt.status === 'succeeded' && sFt.length === 1 && sFt[0]!.entity_type === 'prospect' && pFtp?.contactId === null && pFtp?.to?.contactId === null && pFtp?.prospectId === pFt &&
+        pFtp?.dealId === null && pFtp?.to?.email === 'hari@pros.test' && pFtp?.kind === 'first_touch' && runsFt[0]?.trigger === 'lead_created',
+      { rFt, sFt, runsFt },
+    );
+
+    // ---- Diyaa disabled
+    const hal = await mkContact('hal@acme.test', 'Hal');
+    const dOff = await mkDeal({ primary: hal });
+    await setDiyaa({ enabled: false });
+    const cOff = stub(['cited']);
+    const rDis = await run({ kind: 'idle', entityType: 'deal', entityId: dOff, sourceRef: `idle-${stamp}`, deps: { create: cOff.create } });
+    await setDiyaa({ enabled: true });
+    check('draft: Diyaa disabled -> ai_off and no run row', rDis.status === 'skipped' && rDis.reason === 'ai_off' && (await runsFor(dOff)).length === 0 && cOff.calls.length === 0, rDis);
+
+  } finally {
+    if (prevSecret === undefined) delete process.env.UNSUBSCRIBE_SECRET;
+    else process.env.UNSUBSCRIBE_SECRET = prevSecret;
+    await db.execute(sql`DELETE FROM users WHERE id = ${owner}`);
+  }
+}
+
 async function main() {
   const { db, client } = await import('../src/db/index');
   const s = await import('../src/db/schema');
@@ -261,8 +504,9 @@ async function main() {
     await sectionSuppressions(ctx);
     await sectionEmailTransport(ctx);
     await sectionHookReuse(ctx);
+    await sectionDraft(ctx);
   } catch (err) {
-    check('selftest crashed', false, String(err));
+    check('selftest crashed', false, `${String(err)} | cause: ${String((err as { cause?: unknown }).cause ?? '')}`);
   } finally {
     await db.execute(sql`DELETE FROM tenants WHERE id IN (${A}, ${B})`);
     await client.end({ timeout: 5 });
