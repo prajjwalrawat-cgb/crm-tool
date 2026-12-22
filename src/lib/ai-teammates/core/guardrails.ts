@@ -83,23 +83,42 @@ export function withinLimit(kind: keyof typeof WORD_LIMITS, text: string): boole
   return wordCount(text) <= WORD_LIMITS[kind];
 }
 
-/** True if another contact at the same company got a draft with this hook in the last N days. */
+/**
+ * True if another recipient at the same company got a draft with this hook in the last N days.
+ * With a contactId, "another recipient" is another contact. With a null contactId (an address that
+ * is not a CRM contact) it is another recipient email (compared lower-cased). With a null
+ * companyId, the scope is the same prospectId instead; with neither, nothing can match.
+ */
 export async function hookReusedRecently(
   tenantId: string,
-  companyId: string,
-  contactId: string,
+  companyId: string | null,
+  contactId: string | null,
   hook: string,
   days = 30,
+  opts: { recipientEmail?: string | null; prospectId?: string | null } = {},
 ): Promise<boolean> {
   const h = (hook ?? '').trim().toLowerCase();
   if (!h) return false;
+  const email = (opts.recipientEmail ?? '').trim().toLowerCase();
+  const scope = companyId
+    ? sql`payload->>'companyId' = ${companyId}`
+    : opts.prospectId
+      ? sql`payload->>'prospectId' = ${opts.prospectId}`
+      : null;
+  if (!scope) return false;
+  const other = contactId
+    ? sql`payload->>'contactId' <> ${contactId}`
+    : email
+      ? sql`lower(trim(payload->'to'->>'email')) <> ${email}`
+      : null;
+  if (!other) return false;
   return tenantTransaction(async (tx) => {
     const rows = (await tx.execute(sql`
       SELECT 1 FROM ai_suggestions
       WHERE tenant_id = ${tenantId}
         AND suggestion_type IN ('email_draft', 'whatsapp_draft')
-        AND payload->>'companyId' = ${companyId}
-        AND payload->>'contactId' <> ${contactId}
+        AND ${scope}
+        AND ${other}
         AND lower(trim(payload->>'hook')) = ${h}
         AND created_at > now() - make_interval(days => ${days})
       LIMIT 1

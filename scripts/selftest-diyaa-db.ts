@@ -206,6 +206,42 @@ async function sectionEmailTransport(ctx: Ctx) {
   }
 }
 
+async function sectionHookReuse(ctx: Ctx) {
+  const { A, inTenant, s } = ctx;
+  const { runWithSystemContext } = await import('../src/lib/db-context');
+  const { hookReusedRecently } = await import('../src/lib/ai-teammates/core/guardrails');
+  const [co] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.companies).values({ tenantId: A, name: 'Hook Null Co' } as never).returning());
+  const [pr] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.prospects).values({ tenantId: A, companyName: 'Hook Pros', sourceTag: 'test' } as never).returning());
+  const seed = (scope: Record<string, string>, email: string, hook: string) =>
+    inTenant(A, (tx) =>
+      tx.insert(s.aiSuggestions).values({
+        tenantId: A,
+        entityType: 'contact',
+        entityId: co!.id,
+        targetEntityType: 'contact',
+        targetEntityId: co!.id,
+        suggestionType: 'email_draft',
+        sourceType: 'agent',
+        sourceId: `hk-${Math.random()}`,
+        confidence: 0.5,
+        model: 'stub',
+        agentKey: 'diyaa',
+        payload: { ...scope, contactId: null, to: { contactId: null, email, name: null }, hook },
+      } as never),
+    );
+  await seed({ companyId: co!.id }, 'Alice@Acme.com', 'new Pune plant');
+  await seed({ prospectId: pr!.id }, 'carol@pros.com', 'pros hook');
+  const call = (companyId: string | null, hook: string, email: string | null, prospectId: string | null = null) =>
+    runWithSystemContext(A, () => hookReusedRecently(A, companyId, null, hook, 30, { recipientEmail: email, prospectId }));
+  check('hook reuse (null contact): other email, same company -> true', (await call(co!.id, ' New Pune plant ', 'bob@acme.com')) === true);
+  check('hook reuse (null contact): same email (case/space) -> false', (await call(co!.id, 'new Pune plant', ' ALICE@acme.com ')) === false);
+  check('hook reuse (null contact): no recipient email -> false', (await call(co!.id, 'new Pune plant', null)) === false);
+  check('hook reuse (null contact): other company -> false', (await call(A, 'new Pune plant', 'bob@acme.com')) === false);
+  check('hook reuse (null company): other email, same prospect -> true', (await call(null, 'pros hook', 'dave@pros.com', pr!.id)) === true);
+  check('hook reuse (null company): same email -> false', (await call(null, 'pros hook', 'carol@pros.com', pr!.id)) === false);
+  check('hook reuse (null company, no prospect) -> false', (await call(null, 'pros hook', 'dave@pros.com')) === false);
+}
+
 async function main() {
   const { db, client } = await import('../src/db/index');
   const s = await import('../src/db/schema');
@@ -224,6 +260,7 @@ async function main() {
     await sectionTables(ctx);
     await sectionSuppressions(ctx);
     await sectionEmailTransport(ctx);
+    await sectionHookReuse(ctx);
   } catch (err) {
     check('selftest crashed', false, String(err));
   } finally {

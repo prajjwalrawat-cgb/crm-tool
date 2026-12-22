@@ -66,6 +66,60 @@ async function main() {
   const om = fromMod.readOutboundMeta({ outbound: { from: '"A" <a@b.com>', replyTo: 5, headers: { 'List-Unsubscribe': '<https://x>', Bad: 1, 'X-Inj': 'a\r\nBcc: z@z' } } });
   check('readOutboundMeta: keeps valid strings, drops malformed', om.from === '"A" <a@b.com>' && om.replyTo === undefined && om.headers?.['List-Unsubscribe'] === '<https://x>' && Object.keys(om.headers ?? {}).length === 1, om);
   check('readOutboundMeta: junk input -> {}', [null, 'x', 3, [], { outbound: 'x' }, { outbound: [] }].every((m) => Object.keys(fromMod.readOutboundMeta(m)).length === 0));
+  // Task 4: draft schema + guardrails
+  const sch = await import('../src/lib/ai-teammates/diyaa/schema');
+  const { checkDraft } = await import('../src/lib/ai-teammates/diyaa/check-draft');
+  const { loadPrompt } = await import('../src/lib/ai-teammates/core/prompts');
+  const offers = [{ offerKey: 'o1', approved: ['Cuts audit time by half'], banned: ['guaranteed roi'] }];
+  const words = (n: number) => Array.from({ length: n }, () => 'word').join(' ');
+  const good = {
+    subject: 'Next steps',
+    body: 'Thanks for the call. ' + words(20),
+    claims: [{ text: 'They run two plants', event_id: 'call:1' }, { text: 'Opened a plant', source_url: 'https://Example.com/news/?utm_source=x' }],
+    about_us: ['cuts audit time by half'],
+    hook: 'new plant',
+    cta: 'Book a call',
+    next_step: { text: 'Send quote', date: '2026-12-30' },
+    reasoning: 'Cited call.',
+    confidence: 0.8,
+  };
+  const dctx = (over: Record<string, unknown> = {}) => ({
+    kind: 'post_call' as const,
+    allowedEventIds: new Set(['call:1']),
+    allowedUrls: new Set(['https://example.com/news']),
+    offers,
+    today: '2026-12-22',
+    ...over,
+  });
+  check('checkDraft accepts a fully cited draft', checkDraft(good, dctx()).ok === true, checkDraft(good, dctx()));
+  const uncited = checkDraft({ ...good, claims: [{ text: 'x' }] }, dctx());
+  check('uncited claim -> soft error', !uncited.ok && !uncited.hard, uncited);
+  const badEv = checkDraft({ ...good, claims: [{ text: 'x', event_id: 'call:99' }] }, dctx());
+  check('event id not given -> soft', !badEv.ok && !badEv.hard, badEv);
+  const badUrl = checkDraft({ ...good, claims: [{ text: 'x', source_url: 'https://other.com/a' }] }, dctx());
+  check('source url not given -> soft', !badUrl.ok && !badUrl.hard, badUrl);
+  const banned = checkDraft({ ...good, body: 'We offer Guaranteed ROI for you.' }, dctx());
+  check('banned claim -> hard', !banned.ok && banned.hard, banned);
+  const bannedAbout = checkDraft({ ...good, about_us: ['guaranteed roi in 3 months'] }, dctx());
+  check('banned claim in about_us -> hard', !bannedAbout.ok && bannedAbout.hard, bannedAbout);
+  const unapproved = checkDraft({ ...good, about_us: ['Free for life'] }, dctx());
+  check('about_us not approved -> soft', !unapproved.ok && !unapproved.hard, unapproved);
+  const ft = (n: number, kind: 'first_touch' | 'post_call') => checkDraft({ ...good, body: words(n) }, dctx({ kind }));
+  const ft121 = ft(121, 'first_touch');
+  const pc151 = ft(151, 'post_call');
+  check('121-word first_touch -> soft', !ft121.ok && !ft121.hard, ft121);
+  check('120-word first_touch ok', ft(120, 'first_touch').ok === true);
+  check('150-word followup ok', ft(150, 'post_call').ok === true);
+  check('151-word followup -> soft', !pc151.ok && !pc151.hard, pc151);
+  const past = checkDraft({ ...good, next_step: { text: 'x', date: '2026-12-21' } }, dctx());
+  check('past next_step date -> soft', !past.ok && !past.hard, past);
+  check('next_step today is ok', checkDraft({ ...good, next_step: { text: 'x', date: '2026-12-22' } }, dctx()).ok === true);
+  const { next_step: _ns, ...noNext } = good;
+  check('DraftOutputSchema rejects a missing next_step', !sch.DraftOutputSchema.safeParse(noNext).success);
+  check('DraftOutputSchema accepts a good draft', sch.DraftOutputSchema.safeParse(good).success);
+  check('DraftOutputSchema rejects a bad date format', !sch.DraftOutputSchema.safeParse({ ...good, next_step: { text: 'x', date: '30/12/2026' } }).success);
+  check('ClassifyOutputSchema: label enum + nullable date', sch.ClassifyOutputSchema.safeParse({ label: 'ooo', confidence: 0.9, return_date: null, reasoning: 'auto reply' }).success && !sch.ClassifyOutputSchema.safeParse({ label: 'maybe', confidence: 0.9, return_date: null, reasoning: '' }).success);
+  check('prompts load with version 1', loadPrompt('diyaa/prompts/draft.md').version === 'diyaa-draft@1' && loadPrompt('diyaa/prompts/classify.md').version === 'diyaa-classify@1');
   console.log(`diyaa: ${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
 }
