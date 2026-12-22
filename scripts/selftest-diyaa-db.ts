@@ -110,6 +110,50 @@ async function sectionTables(ctx: Ctx) {
   );
 }
 
+async function sectionSuppressions(ctx: Ctx) {
+  const { A, B, inTenant, s } = ctx;
+  const raw = await import('../src/lib/ai-teammates/diyaa/suppressions');
+  const { runWithSystemContext } = await import('../src/lib/db-context');
+  // Each lib call runs inside its tenant's context, as production callers do.
+  const sup = {
+    addSuppression: (i: Parameters<typeof raw.addSuppression>[0]) => runWithSystemContext(i.tenantId, () => raw.addSuppression(i)),
+    isSuppressed: (t: string, e: string) => runWithSystemContext(t, () => raw.isSuppressed(t, e)),
+    suppressedAmong: (t: string, e: string[]) => runWithSystemContext(t, () => raw.suppressedAmong(t, e)),
+    listSuppressions: (t: string) => runWithSystemContext(t, () => raw.listSuppressions(t)),
+    removeSuppression: (t: string, id: string) => runWithSystemContext(t, () => raw.removeSuppression(t, id)),
+  };
+  const draft = (to: string, status = 'pending') =>
+    inTenant<Array<{ id: string }>>(A, (tx) =>
+      tx
+        .insert(s.aiSuggestions)
+        .values({
+          tenantId: A, entityType: 'deal', entityId: crypto.randomUUID(), sourceType: 'agent', sourceId: `sup-${crypto.randomUUID()}`,
+          confidence: 0.9, model: 'test', agentKey: 'diyaa', suggestionType: 'email_draft', status: status as never,
+          payload: { to: { email: to, name: 'X' }, subject: 's', body: 'b' },
+        })
+        .returning({ id: s.aiSuggestions.id }),
+    );
+  const d1 = (await draft('Carol@Y.com'))[0]!.id;
+  const d2 = (await draft('dave@y.com'))[0]!.id;
+  const statusOf = (id: string) => inTenant<Array<{ st: string }>>(A, (tx) => tx.select({ st: s.aiSuggestions.status }).from(s.aiSuggestions).where(sql`${s.aiSuggestions.id} = ${id}`)).then((r) => r[0]?.st);
+
+  const r1 = await sup.addSuppression({ tenantId: A, email: ' Carol@Y.com ', reason: 'unsubscribe', source: 'link' });
+  const r2 = await sup.addSuppression({ tenantId: A, email: 'carol@y.com', reason: 'unsubscribe', source: 'link' });
+  check('addSuppression twice -> added true then false', r1.added === true && r2.added === false, { r1, r2 });
+  const is1 = await sup.isSuppressed(A, 'CAROL@y.com ');
+  check('isSuppressed matches case-insensitively', is1.suppressed && is1.since instanceof Date, is1);
+  check('isSuppressed false for unlisted', (await sup.isSuppressed(A, 'nobody@y.com')).suppressed === false);
+  check('adding supersedes pending email_draft to that address, others stay pending', (await statusOf(d1)) === 'superseded' && (await statusOf(d2)) === 'pending', { a: await statusOf(d1), b: await statusOf(d2) });
+  check("tenant B never sees tenant A's entry", (await sup.isSuppressed(B, 'carol@y.com')).suppressed === false && (await sup.listSuppressions(B)).every((r) => r.tenantId === B));
+  const among = await sup.suppressedAmong(A, ['Carol@Y.com', 'dave@y.com']);
+  check('suppressedAmong keyed by normalised email', among.size === 1 && among.has('carol@y.com'), [...among.keys()]);
+  const list = await sup.listSuppressions(A);
+  const row = list.find((r) => r.email === 'carol@y.com');
+  check('listSuppressions returns normalised row', !!row);
+  check('removeSuppression removes (and false when absent)', (await sup.removeSuppression(A, row!.id)) === true && (await sup.removeSuppression(A, row!.id)) === false && (await sup.isSuppressed(A, 'carol@y.com')).suppressed === false);
+  check('removeSuppression cannot cross tenants', (await sup.addSuppression({ tenantId: A, email: 'e@y.com', reason: 'manual', source: 'manual', createdBy: 'u1' })).added && (await sup.removeSuppression(B, (await sup.listSuppressions(A)).find((r) => r.email === 'e@y.com')!.id)) === false);
+}
+
 async function main() {
   const { db, client } = await import('../src/db/index');
   const s = await import('../src/db/schema');
@@ -126,6 +170,7 @@ async function main() {
   try {
     await sectionMigration(ctx);
     await sectionTables(ctx);
+    await sectionSuppressions(ctx);
   } catch (err) {
     check('selftest crashed', false, String(err));
   } finally {
