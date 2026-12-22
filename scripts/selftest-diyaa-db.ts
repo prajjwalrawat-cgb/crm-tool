@@ -154,6 +154,58 @@ async function sectionSuppressions(ctx: Ctx) {
   check('removeSuppression cannot cross tenants', (await sup.addSuppression({ tenantId: A, email: 'e@y.com', reason: 'manual', source: 'manual', createdBy: 'u1' })).added && (await sup.removeSuppression(B, (await sup.listSuppressions(A)).find((r) => r.email === 'e@y.com')!.id)) === false);
 }
 
+async function sectionEmailTransport(ctx: Ctx) {
+  const { A, inTenant, s } = ctx;
+  const { deliverEmail } = await import('../src/lib/email/sender');
+  const { setEmailProviderForTest } = await import('../src/lib/email/providers/factory');
+  const { runWithSystemContext } = await import('../src/lib/db-context');
+  type Sent = import('../src/lib/email/providers/types').EmailMessageToSend;
+  const seen: Sent[] = [];
+  setEmailProviderForTest({
+    name: 'console',
+    async send(m) {
+      seen.push(m);
+      return { status: 'accepted', providerMessageId: 'stub-1' };
+    },
+  });
+  try {
+    const insert = (metadata: unknown, key: string) =>
+      inTenant<Array<{ id: string }>>(A, (tx) =>
+        tx
+          .insert(s.emailMessages)
+          .values({
+            tenantId: A, actorUserId: 'agent:diyaa', provider: 'console', status: 'queued', subject: 'Hi', textBody: 'Body',
+            sender: 'placeholder', toRecipients: ['to@x.com'], idempotencyKey: key, metadata: metadata as never,
+          })
+          .returning({ id: s.emailMessages.id }),
+      );
+    const senderOf = (id: string) =>
+      inTenant<Array<{ sender: string }>>(A, (tx) => tx.select({ sender: s.emailMessages.sender }).from(s.emailMessages).where(sql`${s.emailMessages.id} = ${id}`)).then((r) => r[0]?.sender);
+
+    const from = '"Asha Rao" <noreply@saleinx.com>';
+    const [r1] = await insert({ outbound: { from, replyTo: 'asha@acme.com', headers: { 'List-Unsubscribe': '<https://x>' } } }, `diyaa-tx-${Date.now()}-1`);
+    const out = await runWithSystemContext(A, () => deliverEmail(A, r1!.id));
+    const m = seen[0];
+    check(
+      'deliverEmail passes metadata.outbound through',
+      out.status === 'sent' && m?.from === from && m?.replyTo === 'asha@acme.com' && m?.headers?.['List-Unsubscribe'] === '<https://x>' && (await senderOf(r1!.id)) === from,
+      { out, m, sender: await senderOf(r1!.id) },
+    );
+
+    const [r2] = await insert({}, `diyaa-tx-${Date.now()}-2`);
+    await runWithSystemContext(A, () => deliverEmail(A, r2!.id));
+    const m2 = seen[1];
+    check('deliverEmail without outbound keeps default sender, no replyTo/headers', !!m2 && m2.replyTo === undefined && m2.headers === undefined && m2.from === (await senderOf(r2!.id)) && m2.from !== from, m2);
+
+    const [r3] = await insert({ outbound: { from: 'a@b.com\r\nBcc: z@z.com', replyTo: 7, headers: { Ok: 'v', Bad: 3 } } }, `diyaa-tx-${Date.now()}-3`);
+    await runWithSystemContext(A, () => deliverEmail(A, r3!.id));
+    const m3 = seen[2];
+    check('deliverEmail ignores malformed outbound (control chars, non-strings)', !!m3 && !/[\r\n]/.test(m3.from) && m3.replyTo === undefined && JSON.stringify(m3.headers) === '{"Ok":"v"}', m3);
+  } finally {
+    setEmailProviderForTest(null);
+  }
+}
+
 async function main() {
   const { db, client } = await import('../src/db/index');
   const s = await import('../src/db/schema');
@@ -171,6 +223,7 @@ async function main() {
     await sectionMigration(ctx);
     await sectionTables(ctx);
     await sectionSuppressions(ctx);
+    await sectionEmailTransport(ctx);
   } catch (err) {
     check('selftest crashed', false, String(err));
   } finally {

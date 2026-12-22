@@ -28,8 +28,10 @@ import type { EmailProvider } from './types';
  * provider per deployment.
  */
 let cached: EmailProvider | null = null;
+let override: EmailProvider | null = null;
 
 export function getEmailProvider(): EmailProvider {
+  if (override) return override;
   if (cached) return cached;
 
   const choice = (process.env.EMAIL_PROVIDER ?? 'console').toLowerCase();
@@ -76,6 +78,11 @@ export function getSenderIdentity(): string {
 /** Test seam â€” drop the cached provider so the next call re-reads env. */
 export function _resetEmailProviderCache(): void {
   cached = null;
+}
+
+/** Test seam — force a provider (null restores env-based selection). */
+export function setEmailProviderForTest(p: EmailProvider | null): void {
+  override = p;
 }
 
 /**

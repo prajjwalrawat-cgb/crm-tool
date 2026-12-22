@@ -55,6 +55,17 @@ async function main() {
   check('maskEmail: malformed input does not throw', typeof tok.maskEmail('nonsense') === 'string');
   check('urls: api and page paths', tok.unsubscribeUrl('abc').endsWith('/api/public/unsubscribe/abc') && tok.unsubscribePageUrl('abc').endsWith('/unsubscribe/abc'));
   check('normaliseEmail trims and lower-cases', (await import('../src/lib/ai-teammates/diyaa/suppressions')).normaliseEmail(' Bob@X.com ') === 'bob@x.com');
+  const fromMod = await import('../src/lib/email/from');
+  const asha = fromMod.buildFromHeader('Asha Rao', 'Saleinx <noreply@saleinx.com>');
+  check('buildFromHeader: name + Name <addr>', asha === '"Asha Rao" <noreply@saleinx.com>', asha);
+  const evil = fromMod.buildFromHeader('Evil"\r\nBcc: x@y', 'noreply@s.com');
+  check('buildFromHeader: hostile name -> one line, quote escaped, addr kept', !/[\r\n]/.test(evil) && evil.startsWith('"Evil\\"') && evil.endsWith('" <noreply@s.com>'), evil);
+  const bs = fromMod.buildFromHeader('A\\B', 'n@s.com');
+  check('buildFromHeader: backslash escaped', bs === '"A\\\\B" <n@s.com>', bs);
+  check('buildFromHeader: empty/null name -> bare address', fromMod.buildFromHeader('', 'noreply@s.com') === 'noreply@s.com' && fromMod.buildFromHeader(null, 'X <noreply@s.com>') === 'noreply@s.com');
+  const om = fromMod.readOutboundMeta({ outbound: { from: '"A" <a@b.com>', replyTo: 5, headers: { 'List-Unsubscribe': '<https://x>', Bad: 1, 'X-Inj': 'a\r\nBcc: z@z' } } });
+  check('readOutboundMeta: keeps valid strings, drops malformed', om.from === '"A" <a@b.com>' && om.replyTo === undefined && om.headers?.['List-Unsubscribe'] === '<https://x>' && Object.keys(om.headers ?? {}).length === 1, om);
+  check('readOutboundMeta: junk input -> {}', [null, 'x', 3, [], { outbound: 'x' }, { outbound: [] }].every((m) => Object.keys(fromMod.readOutboundMeta(m)).length === 0));
   console.log(`diyaa: ${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
 }
