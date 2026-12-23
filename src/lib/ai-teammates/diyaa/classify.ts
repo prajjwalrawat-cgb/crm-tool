@@ -38,6 +38,22 @@ export const MIN_CLASSIFY_CONFIDENCE = 0.6;
 /** Pre-call estimate for the cost cap: one short Haiku call, rounded up. */
 const COST_ESTIMATE_USD = 0.01;
 const OOO_FALLBACK_DAYS = 7;
+/** Confidence stored for a keyword-detected unsubscribe (no model call was made). */
+export const KEYWORD_CONFIDENCE = 1;
+const UNSUBSCRIBE_PATTERNS = [
+  /\bunsubscribe\b/,
+  /\bremove me from\b/,
+  /\btake me off\b/,
+  /\bstop (emailing|e-mailing|mailing|sending|contacting)\b/,
+  /\b(do not|don't|dont|never) (email|e-mail|mail|contact|message) me\b/,
+  /\bopt(-| )?out\b/,
+];
+
+/** Deterministic, case-insensitive unsubscribe check, used when the cost cap blocks the Claude call. */
+export function looksLikeUnsubscribe(text: string): boolean {
+  const t = text.toLowerCase().replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, ' ');
+  return UNSUBSCRIBE_PATTERNS.some((re) => re.test(t));
+}
 const DRAFT_LABELS = new Set<ReplyLabel>(['interested', 'meeting_request', 'not_now', 'objection', 'wrong_person']);
 const HOT_LABELS = new Set<ReplyLabel>(['interested', 'meeting_request']);
 
@@ -119,15 +135,17 @@ async function classify(input: ClassifyInput): Promise<ClassifyResult> {
 
   let usage: LlmUsage | undefined;
   let fetchError: string | undefined;
+  const store = (label: ReplyLabel, confidence: number, bodySource: 'gmail' | 'snippet') => {
+    const row = { entityType, entityId, label, confidence, bodySource, runId };
+    return tenantTransaction((tx) =>
+      tx
+        .insert(emailClassifications)
+        .values({ tenantId, emailId, ...row })
+        .onConflictDoUpdate({ target: [emailClassifications.tenantId, emailClassifications.emailId], set: row }),
+    );
+  };
   try {
-    // 4. Cost cap. A capped run gives up its key so the email can be classified later.
-    if (!(await checkCap(tenantId, COST_ESTIMATE_USD)).ok) {
-      await finishRun(tenantId, runId, { status: 'skipped', skipReason: 'cost_cap', promptVersion: prompt.version });
-      await releaseKey(tenantId, runId, key);
-      return skip('cost_cap');
-    }
-
-    // 5. Body at run time; the stored snippet when that fails or is empty.
+    // 4. Body at run time; the stored snippet when that fails or is empty.
     let text = '';
     let bodySource: 'gmail' | 'snippet' = 'snippet';
     if (mail.providerMessageId) {
@@ -140,6 +158,21 @@ async function classify(input: ClassifyInput): Promise<ClassifyResult> {
     }
     if (bodySource === 'snippet') text = (mail.snippet ?? '').trim();
 
+    // 5. Cost cap. A capped run gives up its key so the email can be classified later,
+    // but an unsubscribe is honoured now: a free keyword check stands in for Claude.
+    if (!(await checkCap(tenantId, COST_ESTIMATE_USD)).ok) {
+      const unsubscribe = looksLikeUnsubscribe(text);
+      text = '';
+      let action: ClassifyAction | undefined;
+      if (unsubscribe) {
+        await store('unsubscribe', KEYWORD_CONFIDENCE, bodySource);
+        action = (await listUnsubscribe(input, mail.sender)).action;
+      }
+      await finishRun(tenantId, runId, { status: 'skipped', skipReason: 'cost_cap', error: fetchError, promptVersion: prompt.version });
+      await releaseKey(tenantId, runId, key);
+      return { status: 'skipped', reason: 'cost_cap', ...(action && { label: 'unsubscribe' as const, action }) };
+    }
+
     // 6. One Haiku call.
     const res = await callStructured({ model: fastModel(), system: prompt.text, user: emailBlock(text), schema: ClassifyOutputSchema, maxTokens: 1_000, effort: 'low', create: deps.create });
     text = '';
@@ -149,16 +182,11 @@ async function classify(input: ClassifyInput): Promise<ClassifyResult> {
       return { status: 'failed', reason: res.error };
     }
     const out = res.data;
-    const label: ReplyLabel = out.confidence < MIN_CLASSIFY_CONFIDENCE ? 'other' : out.label;
+    // Low confidence means `other`, except unsubscribe: listing an address is always the safe side.
+    const label: ReplyLabel = out.label === 'unsubscribe' || out.confidence >= MIN_CLASSIFY_CONFIDENCE ? out.label : 'other';
 
     // 7. Store the label (never the body).
-    const row = { entityType, entityId, label, confidence: out.confidence, bodySource, runId };
-    await tenantTransaction((tx) =>
-      tx
-        .insert(emailClassifications)
-        .values({ tenantId, emailId, ...row })
-        .onConflictDoUpdate({ target: [emailClassifications.tenantId, emailClassifications.emailId], set: row }),
-    );
+    await store(label, out.confidence, bodySource);
 
     // 8. Act.
     const result = await act({ input, label, confidence: out.confidence, returnDate: out.return_date, sender: mail.sender, snippet: mail.snippet ?? '', runId, now: (deps.now ?? (() => new Date()))() });
@@ -177,6 +205,18 @@ async function classify(input: ClassifyInput): Promise<ClassifyResult> {
   }
 }
 
+/** List the sender on the do-not-email list, with an activity row. */
+async function listUnsubscribe(input: ClassifyInput, sender: string | null): Promise<{ action: ClassifyAction; reason?: string }> {
+  const { tenantId, emailId, entityType, entityId } = input;
+  const email = senderAddress(sender);
+  if (!email) return { action: 'none', reason: 'no_sender' };
+  await tenantTransaction(async (tx) => {
+    const { added } = await addSuppression({ tenantId, email, reason: 'unsubscribe', source: 'reply', sourceRef: emailId, createdBy: DIYAA_ACTOR }, tx);
+    await recordActivity(tx, { tenantId, actorUserId: null, entityType, entityId, action: 'agent_unsubscribed', metadata: { actor: DIYAA_ACTOR, emailId, added } });
+  });
+  return { action: 'suppressed' };
+}
+
 async function act(a: {
   input: ClassifyInput;
   label: ReplyLabel;
@@ -191,14 +231,7 @@ async function act(a: {
   const email = senderAddress(a.sender);
 
   // Unsubscribe always acts, even on a reply attached to a contact or a guessed deal.
-  if (a.label === 'unsubscribe') {
-    if (!email) return { action: 'none', reason: 'no_sender' };
-    await tenantTransaction(async (tx) => {
-      const { added } = await addSuppression({ tenantId, email, reason: 'unsubscribe', source: 'reply', sourceRef: emailId, createdBy: DIYAA_ACTOR }, tx);
-      await recordActivity(tx, { tenantId, actorUserId: null, entityType, entityId, action: 'agent_unsubscribed', metadata: { actor: DIYAA_ACTOR, emailId, added } });
-    });
-    return { action: 'suppressed' };
-  }
+  if (a.label === 'unsubscribe') return listUnsubscribe(a.input, a.sender);
 
   // Everything else only on a confidently matched, open deal.
   if (entityType !== 'deal' || needsReview) return { action: 'none' };

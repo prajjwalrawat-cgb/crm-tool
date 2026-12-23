@@ -153,6 +153,11 @@ async function main() {
   } finally {
     globalThis.fetch = realFetch;
   }
+  const { looksLikeUnsubscribe } = await import('../src/lib/ai-teammates/diyaa/classify');
+  const yes = ['Please UNSUBSCRIBE me', 'Remove me from your list.', 'take me off this list', 'Stop emailing me', 'stop sending these', 'Do not email me again', 'don’t contact me', 'I want to opt-out', 'opt out please'];
+  const no = ["I'll subscribe next quarter", "please don't stop", 'Send the quote', 'Stop by our office on Friday', 'We opted for the other vendor', ''];
+  check('looksLikeUnsubscribe: positive phrases match', yes.every(looksLikeUnsubscribe), yes.filter((t) => !looksLikeUnsubscribe(t)));
+  check('looksLikeUnsubscribe: neutral text does not match', no.every((t) => !looksLikeUnsubscribe(t)), no.filter(looksLikeUnsubscribe));
   console.log(`diyaa: ${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
 }

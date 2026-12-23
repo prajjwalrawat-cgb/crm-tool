@@ -250,7 +250,11 @@ type GmailPart = {
   parts?: GmailPart[];
 };
 
-/** Depth-first: the first inline (non-attachment) part of this MIME type. */
+/**
+ * Depth-first: the first inline (non-attachment) part of this MIME type. A part whose
+ * text arrives only via body.attachmentId (no inline data) is skipped; the caller then
+ * falls back to the stored snippet.
+ */
 function findPart(part: GmailPart | undefined, mimeType: string): GmailPart | null {
   if (!part) return null;
   if (part.mimeType?.toLowerCase() === mimeType && part.body?.data && !part.filename) return part;

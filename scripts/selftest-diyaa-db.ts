@@ -706,9 +706,9 @@ async function sectionClassify(ctx: Ctx) {
     const [co] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.companies).values({ tenantId: A, name: `Classify Co ${stamp}` } as never).returning());
     const mkContact = async (email: string, first: string) =>
       (await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.contacts).values({ tenantId: A, companyId: co!.id, firstName: first, lastName: 'K', email }).returning()))[0]!.id;
-    const mkDeal = async (primary: string) => {
+    const mkDeal = async (primary: string, stage = 'proposal') => {
       const [d] = await inTenant<Array<{ id: string }>>(A, (tx) =>
-        tx.insert(s.deals).values({ tenantId: A, name: `Cls deal ${Math.random().toString(36).slice(2, 8)}`, stage: 'proposal', companyId: co!.id, ownerId: owner, expectedCloseDate: '2027-03-31' } as never).returning(),
+        tx.insert(s.deals).values({ tenantId: A, name: `Cls deal ${Math.random().toString(36).slice(2, 8)}`, stage, companyId: co!.id, ownerId: owner, expectedCloseDate: '2027-03-31', ...(stage === 'lost' && { lostReason: 'Price' }) } as never).returning(),
       );
       await inTenant(A, (tx) => tx.insert(s.dealContacts).values({ tenantId: A, dealId: d!.id, contactId: primary, isPrimary: true }));
       return d!.id;
@@ -768,10 +768,10 @@ async function sectionClassify(ctx: Ctx) {
       (await db.execute(sql`SELECT actor_user_id, metadata FROM activity_logs WHERE tenant_id = ${A} AND entity_id = ${entityId} AND action = ${action}`)) as unknown as Array<{ actor_user_id: string | null; metadata: Record<string, unknown> }>;
     const runsFor = async (emailId: string) =>
       (await db.execute(sql`SELECT id, status, skill, trigger, error, prompt_version FROM agent_runs WHERE tenant_id = ${A} AND skill = 'classify_reply' AND idempotency_key LIKE ${`%:${emailId}:%`}`)) as unknown as Array<{ id: string; status: string; skill: string; trigger: string; error: string | null; prompt_version: string | null }>;
-    const scenario = async (first: string, opts: { needsReview?: boolean } = {}) => {
+    const scenario = async (first: string, opts: { needsReview?: boolean; stage?: string } = {}) => {
       const email = `${first.toLowerCase()}@acme.test`;
       const contact = await mkContact(email, first);
-      const deal = await mkDeal(contact);
+      const deal = await mkDeal(contact, opts.stage);
       const emailId = await mkInbound({ entityType: 'deal', entityId: deal, sender: email, needsReview: opts.needsReview });
       return { email, contact, deal, emailId };
     };
@@ -894,6 +894,55 @@ async function sectionClassify(ctx: Ctx) {
     const rC = await run({ emailId: eC, entityType: 'contact', entityId: cc, needsReview: false, deps: { create: classifier('unsubscribe').create } });
     const supC = (await db.execute(sql`SELECT 1 FROM email_suppressions WHERE tenant_id = ${A} AND email = 'cora@acme.test'`)) as unknown as unknown[];
     check('classify: contact-only unsubscribe -> still listed', rC.action === 'suppressed' && supC.length === 1 && (await actsFor(cc, 'agent_unsubscribed')).length === 1, rC);
+
+    const listed = async (email: string) => ((await db.execute(sql`SELECT 1 FROM email_suppressions WHERE tenant_id = ${A} AND email = ${email}`)) as unknown as unknown[]).length === 1;
+
+    // ---- needsReview deal + unsubscribe
+    const nu = await scenario('Nell', { needsReview: true });
+    const dNu = drafter();
+    const rNu = await run({ emailId: nu.emailId, entityType: 'deal', entityId: nu.deal, needsReview: true, deps: { create: classifier('unsubscribe').create, draft: { create: dNu.create } } });
+    check(
+      'classify: needsReview deal + unsubscribe -> listed, no draft call, no hot reply',
+      rNu.action === 'suppressed' && (await listed(nu.email)) && dNu.calls.length === 0 && (await actsFor(nu.deal, 'agent_hot_reply')).length === 0 && (await suggestionsFor(nu.deal)).length === 0,
+      rNu,
+    );
+
+    // ---- closed deal + interested
+    const cl = await scenario('Carl', { stage: 'lost' });
+    const dCl = drafter();
+    const rCl = await run({ emailId: cl.emailId, entityType: 'deal', entityId: cl.deal, needsReview: false, deps: { create: classifier('interested').create, draft: { create: dCl.create } } });
+    check('classify: closed deal + interested -> no draft', rCl.label === 'interested' && rCl.action === 'none' && dCl.calls.length === 0 && (await suggestionsFor(cl.deal)).length === 0, rCl);
+
+    // ---- model unsubscribe at low confidence
+    const lu = await scenario('Lily');
+    const rLu = await run({ emailId: lu.emailId, entityType: 'deal', entityId: lu.deal, needsReview: false, deps: { create: classifier('unsubscribe', 0.5).create, draft: { create: drafter().create } } });
+    check('classify: model unsubscribe at 0.5 -> still listed, label unsubscribe', rLu.label === 'unsubscribe' && rLu.action === 'suppressed' && (await listed(lu.email)) && (await classificationOf(lu.emailId))?.label === 'unsubscribe', rLu);
+
+    // ---- cost cap reached: keyword fallback
+    await runWithSystemContext(A, () => st.updateAgentSettings(A, 'vedaa', { settings: { dailyCostCapUsd: 0.5 } }, 'selftest'));
+    const [spend] = await inTenant<Array<{ id: string }>>(A, (tx) =>
+      tx.insert(s.agentRuns).values({ tenantId: A, agentKey: 'vedaa', skill: 'research', trigger: 'manual', idempotencyKey: `cls-spend-${stamp}`, status: 'succeeded', costUsd: '0.5' }).returning(),
+    );
+    try {
+      const ck = await scenario('Kurt');
+      const cK = classifier('other');
+      const rK = await run({ emailId: ck.emailId, entityType: 'deal', entityId: ck.deal, needsReview: false, deps: { create: cK.create, fetchBody: async () => 'Hi, please unsubscribe me from these emails.' } });
+      const clsK = await classificationOf(ck.emailId);
+      const runK = (await db.execute(sql`SELECT status, skip_reason FROM agent_runs WHERE tenant_id = ${A} AND skill = 'classify_reply' AND entity_id = ${ck.deal}`)) as unknown as Array<{ status: string; skip_reason: string }>;
+      check(
+        'classify: cap reached + "please unsubscribe me" -> listed with 0 LLM calls, keyword classification, run skipped cost_cap',
+        rK.status === 'skipped' && rK.reason === 'cost_cap' && rK.action === 'suppressed' && cK.calls.length === 0 && (await listed(ck.email)) && clsK?.label === 'unsubscribe' && clsK.confidence === 1 &&
+          clsK.body_source === 'gmail' && runK.length === 1 && runK[0]!.status === 'skipped' && runK[0]!.skip_reason === 'cost_cap' && (await actsFor(ck.deal, 'agent_unsubscribed')).length === 1,
+        { rK, clsK, runK },
+      );
+      const cn = await scenario('Neil');
+      const cN = classifier('other');
+      const rNn = await run({ emailId: cn.emailId, entityType: 'deal', entityId: cn.deal, needsReview: false, deps: { create: cN.create, fetchBody: async () => 'Sounds good, send the quote.' } });
+      check('classify: cap reached + neutral body -> not listed, no classification, 0 LLM calls', rNn.status === 'skipped' && rNn.reason === 'cost_cap' && !rNn.action && cN.calls.length === 0 && !(await listed(cn.email)) && !(await classificationOf(cn.emailId)), rNn);
+    } finally {
+      await db.execute(sql`DELETE FROM agent_runs WHERE id = ${spend!.id}`);
+      await runWithSystemContext(A, () => st.updateAgentSettings(A, 'vedaa', { settings: { dailyCostCapUsd: 5 } }, 'selftest'));
+    }
 
     // ---- twice
     const cT = classifier('other');
