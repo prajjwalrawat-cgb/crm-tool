@@ -190,6 +190,20 @@ Vedaa is the first AI teammate: a research agent that builds a sourced research 
 - Migration `0085` runs in the build chain and is inert until a workspace turns agents on.
 - Tests: `pnpm selftest:ai-teammates` (pure) and `pnpm selftest:ai-teammates-db` (test database, never production). No test calls Claude.
 
+### Diyaa (sales assistant)
+
+Diyaa drafts emails into the AI suggestions queue. She drafts a follow-up after a call is summarised, a reply when a client answers, and a nudge for deals that have gone idle. Optionally she writes a first touch to a researched prospect. She also sorts incoming replies, keeps a do-not-email list, and adds a one-click unsubscribe link to first-touch emails. Everything is off by default.
+
+- Nothing is sent without approval: only the deal owner can send a draft (managers can review and edit). The email goes out in the owner's name with their Reply-To.
+- Turn it on: Settings, AI Teammates. The workspace AI setting, the Diyaa switch, the skill (follow-up drafts, outreach drafts) and the trigger (call transcribed, email received, deal idle, lead created) must all be on. First touch also needs its own switch.
+- Triggers: a call summary, a new inbound reply, a daily idle check (up to 50 drafts per workspace per day), and a finished Vedaa research card on a prospect.
+- Reply sorting: each reply is labelled (interested, meeting request, not now, objection, wrong person, out of office, unsubscribe, other). An unsubscribe reply adds the address to the do-not-email list. Interested and meeting-request replies get a reply draft and a "hot reply" reminder in Today's Focus.
+- Cost: shares the workspace daily cap with Vedaa. Drafts use Sonnet, sorting uses Haiku. Over the cap, runs are skipped and logged.
+- Privacy: replies are read only for reps with Gmail connected. The full body is fetched when the run happens (capped at 8,000 characters) and is never stored, only the label.
+- Environment: `UNSUBSCRIBE_SECRET` (signs unsubscribe links). First-touch drafts are refused without it. See `.env.example`.
+- Migration `0086` runs in the build chain and is inert until a workspace turns Diyaa on.
+- Tests: `pnpm selftest:diyaa` (pure) and `pnpm selftest:diyaa-db` (test database, never production). No test calls Claude, Gmail or a real mail provider.
+
 ## Learn More
 
 To learn more about Next.js, take a look at the following resources:

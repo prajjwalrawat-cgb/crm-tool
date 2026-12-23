@@ -1507,6 +1507,159 @@ async function sectionUnsubscribe(ctx: Ctx) {
   }
 }
 
+/**
+ * End to end, everything stubbed (Claude, Gmail body, email provider): call summarised ->
+ * draft -> owner sends -> reply ingested -> classified `interested` -> reply draft + Focus
+ * hot_reply -> owner sends the reply -> hot_reply resolves. Its own tenant.
+ */
+async function sectionIntegration(ctx: Ctx) {
+  const { inTenant: _unused, s, db } = ctx;
+  void _unused;
+  const { runWithSystemContext, runWithTenantContext, tenantTransaction } = await import('../src/lib/db-context');
+  const st = await import('../src/lib/ai-teammates/core/settings');
+  const wf = await import('../src/lib/inngest/workflows/diyaa');
+  const { ingestSyncedMessage, setIngestSendForTest } = await import('../src/lib/email/gmail/ingest');
+  const { setEmailProviderForTest, getSenderIdentity } = await import('../src/lib/email/providers/factory');
+  const { buildFromHeader } = await import('../src/lib/email/from');
+  const { sendDiyaaDraftCore } = await import('../src/lib/ai-teammates/diyaa/send');
+  const { generateForTenant } = await import('../src/lib/focus/generate');
+  type Msg = import('@anthropic-ai/sdk').default.Message;
+  type Sent = import('../src/lib/email/providers/types').EmailMessageToSend;
+
+  const stamp = Date.now();
+  const [tc] = (await db.execute(sql`INSERT INTO tenants (name, slug) VALUES ('ZZ DIY E2E', ${`zz-diy-e2e-${stamp}`}) RETURNING id`)) as unknown as Array<{ id: string }>;
+  const T = tc!.id;
+  const inT: Ctx['inTenant'] = (tenantId, fn) => runWithSystemContext(tenantId, () => tenantTransaction(fn as never)) as never;
+  const step = { run: <X>(_id: string, fn: () => Promise<X>) => fn(), sleep: async () => {} };
+  const prevSecret = process.env.UNSUBSCRIBE_SECRET;
+  process.env.UNSUBSCRIBE_SECRET = 'selftest-unsubscribe-secret';
+  const owner = `zz_diy_e2e_${stamp}`;
+  const ownerEmail = `${owner}@example.test`;
+  try {
+    await db.execute(sql`INSERT INTO organization_settings (tenant_id) VALUES (${T}) ON CONFLICT (tenant_id) DO NOTHING`);
+    await db.execute(sql`UPDATE organization_settings SET ai_enabled = true WHERE tenant_id = ${T}`);
+    await db.insert(s.users).values({ id: owner, email: ownerEmail, firstName: 'Asha', lastName: 'Rao' });
+    await inT(T, (tx) => tx.insert(s.memberships).values({ tenantId: T, userId: owner, role: 'member' }));
+
+    // 1. AI, Diyaa, followup_draft and every trigger on.
+    await runWithSystemContext(T, () => st.updateAgentSettings(T, 'vedaa', { settings: { dailyCostCapUsd: 5 } }, 'selftest'));
+    await runWithSystemContext(T, () =>
+      st.updateAgentSettings(T, 'diyaa', { enabled: true, settings: { skills: { followup_draft: { enabled: true }, outreach_draft: { enabled: true } }, triggers: { call_transcribed: true, email_received: true, deal_idle: true, lead_created: true } } } as never, 'selftest'),
+    );
+
+    const [co] = await inT<Array<{ id: string }>>(T, (tx) => tx.insert(s.companies).values({ tenantId: T, name: `E2E Co ${stamp}` } as never).returning());
+    const clientEmail = `ravi.${stamp}@e2e-client.test`;
+    const [contact] = await inT<Array<{ id: string }>>(T, (tx) => tx.insert(s.contacts).values({ tenantId: T, companyId: co!.id, firstName: 'Ravi', lastName: 'K', email: clientEmail }).returning());
+    const [deal] = await inT<Array<{ id: string }>>(T, (tx) =>
+      tx.insert(s.deals).values({ tenantId: T, name: `E2E deal ${stamp}`, stage: 'proposal', companyId: co!.id, contactId: contact!.id, ownerId: owner, expectedCloseDate: '2027-03-31' } as never).returning(),
+    );
+    await inT(T, (tx) => tx.insert(s.dealContacts).values({ tenantId: T, dealId: deal!.id, contactId: contact!.id, isPrimary: true }));
+    const [call] = await inT<Array<{ id: string }>>(T, (tx) =>
+      tx
+        .insert(s.calls)
+        .values({ tenantId: T, provider: 'mock', providerCallId: `e2e-${stamp}`, direction: 'outbound', userId: owner, leadId: deal!.id, contactId: contact!.id, fromNumber: '+919800000001', toNumber: '+919811122233', status: 'completed', notes: 'Discussed a pipe order for the new plant.', startedAt: new Date() } as never)
+        .returning(),
+    );
+
+    // Stubs: events captured, Claude stubbed, provider = console-style recorder.
+    type Ev = { name: string; data: Record<string, unknown> };
+    let events: Ev[] = [];
+    const sendEv = async (name: string, data: unknown) => {
+      events.push({ name, data: data as Record<string, unknown> });
+    };
+    const tomorrow = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10);
+    const reply = (text: string, model: string) =>
+      ({
+        id: 'm', type: 'message', role: 'assistant', model, stop_reason: 'end_turn', content: [{ type: 'text', text }],
+        usage: { input_tokens: 500, output_tokens: 100, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, server_tool_use: null },
+      }) as unknown as Msg;
+    const draftCreate = async (p: unknown) => {
+      const user = String(((p as { messages: Array<{ content: unknown }> }).messages[0]?.content) ?? '');
+      const ev = /\[((?:call|deal|note|email|prospect|stage_change):[0-9a-f-]{36})\]/.exec(user)?.[1] ?? 'none';
+      return reply(
+        JSON.stringify({
+          subject: 'Following up on our call', body: 'Thanks for the call today. Happy to share the pipe specs.', claims: [{ text: 'We discussed a pipe order.', event_id: ev }], about_us: [], hook: null,
+          cta: 'Can we talk on Friday?', next_step: { text: 'Call to confirm specs', date: tomorrow }, reasoning: 'Follow-up.', confidence: 0.8,
+        }),
+        'stub-sonnet',
+      );
+    };
+    const outbox: Sent[] = [];
+    setEmailProviderForTest({
+      name: 'console',
+      async send(m) {
+        outbox.push(m);
+        return { status: 'accepted', providerMessageId: `e2e-out-${outbox.length}` };
+      },
+    });
+    wf.setDiyaaDepsForTest({
+      send: sendEv,
+      draft: { create: draftCreate },
+      classify: { create: async () => reply(JSON.stringify({ label: 'interested', confidence: 0.92, return_date: null, reasoning: 'stub' }), 'stub-haiku'), fetchBody: async () => 'Sounds good, please send the price list and let us book a call.', draft: { create: draftCreate } },
+    });
+    setIngestSendForTest(sendEv);
+    const sendAsOwner = (suggestionId: string) => runWithTenantContext({ tenantId: T, userId: owner }, () => sendDiyaaDraftCore({ tenantId: T, userId: owner, suggestionId }));
+    const pendingDrafts = () =>
+      db.execute(sql`SELECT id, status, payload FROM ai_suggestions WHERE tenant_id = ${T} AND agent_key = 'diyaa' AND suggestion_type = 'email_draft' ORDER BY created_at`) as unknown as Promise<Array<{ id: string; status: string; payload: Record<string, any> }>>; // eslint-disable-line @typescript-eslint/no-explicit-any
+    const hotRows = () =>
+      db.execute(sql`SELECT status::text, user_id, details FROM user_reminders WHERE tenant_id = ${T} AND deal_id = ${deal!.id} AND type = 'hot_reply'`) as unknown as Promise<Array<{ status: string; user_id: string; details: Record<string, unknown> }>>;
+
+    // 2. Call summarised -> draft request -> draft.
+    const rc = await wf.diyaaOnCallSummarizedHandler({ event: { data: { tenantId: T, callId: call!.id } }, step });
+    const req = events.find((e) => e.name === 'ai/diyaa.draft_requested');
+    check('e2e: call summarised -> one draft_requested for the deal', rc.status === 'sent' && events.length === 1 && req?.data.kind === 'post_call' && req.data.entityId === deal!.id, { rc, events });
+    const rd = await wf.diyaaDraftHandler({ event: { data: req!.data as never }, step });
+    const d1 = (await pendingDrafts())[0];
+    check('e2e: draft handler creates a pending post_call draft to the contact', rd.status === 'succeeded' && !!d1 && d1.status === 'pending' && d1.payload.kind === 'post_call' && d1.payload.to?.email === clientEmail, { rd, d1 });
+
+    // 3. Owner sends it: From and Reply-To are the owner's.
+    const r1 = await sendAsOwner(d1!.id);
+    const m1 = outbox[0];
+    check(
+      'e2e: owner send -> From "<Owner>" <system address>, Reply-To the owner, to the contact',
+      r1.ok && outbox.length === 1 && m1?.from === buildFromHeader('Asha Rao', getSenderIdentity()) && m1?.replyTo === ownerEmail && JSON.stringify(m1?.to) === JSON.stringify([clientEmail]),
+      { r1, m1 },
+    );
+    check('e2e: the draft is accepted after the send', (await pendingDrafts())[0]?.status === 'accepted');
+
+    // 4. The client replies: simulated ingest -> classification.
+    events = [];
+    const message = {
+      externalId: `e2e-in-${stamp}`, threadId: `th-e2e-${stamp}`, subject: 'Re: Following up on our call', snippet: 'Sounds good, please send the price list.', timestamp: Date.now(),
+      from: [{ email: clientEmail, name: 'Ravi K' }], to: [{ email: ownerEmail, name: 'Asha' }], cc: [],
+    };
+    const ing = await runWithSystemContext(T, () => ingestSyncedMessage({ tenantId: T, actorUserId: owner, mailboxEmail: ownerEmail, excludedDomains: [], excludedAddresses: [], message, direction: 'inbound' }));
+    const inb = events.find((e) => e.name === 'crm/email.inbound_received');
+    check('e2e: ingest attaches the reply to the deal and announces it', ing.status === 'created' && inb?.data.entityType === 'deal' && inb.data.entityId === deal!.id && inb.data.needsReview === false, { ing, events });
+    const rcl = await wf.diyaaOnInboundReceivedHandler({ event: { data: inb!.data as never }, step });
+    check('e2e: inbound handler classifies the reply interested and drafts', rcl.status === 'succeeded' && rcl.label === 'interested' && rcl.action === 'draft', rcl);
+
+    // 5. A reply draft exists and the owner has a hot_reply row.
+    const all = await pendingDrafts();
+    const replyDraft = all.find((d) => d.payload.kind === 'reply');
+    check('e2e: a pending reply draft exists, linked to the inbound email and its classification', all.length === 2 && replyDraft?.status === 'pending' && replyDraft.payload.inReplyToEmailId === (ing.status === 'created' ? ing.emailId : null) && replyDraft.payload.classification?.label === 'interested', all);
+    await generateForTenant(T);
+    const hot = await hotRows();
+    check('e2e: generateForTenant gives the owner one open hot_reply row for the deal', hot.length === 1 && hot[0]!.status === 'open' && hot[0]!.user_id === owner && hot[0]!.details.label === 'interested', hot);
+
+    // 6. The owner sends the reply; the row resolves on the next refresh.
+    await new Promise((r) => setTimeout(r, 50));
+    const r2 = await sendAsOwner(replyDraft!.id);
+    check('e2e: owner sends the reply draft', r2.ok && outbox.length === 2 && outbox[1]!.replyTo === ownerEmail, { r2 });
+    await generateForTenant(T);
+    const hot2 = await hotRows();
+    check('e2e: after the reply is sent the hot_reply row resolves', hot2.length === 1 && hot2[0]!.status === 'resolved', hot2);
+  } finally {
+    wf.setDiyaaDepsForTest(null);
+    setIngestSendForTest(null);
+    setEmailProviderForTest(null);
+    if (prevSecret === undefined) delete process.env.UNSUBSCRIBE_SECRET;
+    else process.env.UNSUBSCRIBE_SECRET = prevSecret;
+    await db.execute(sql`DELETE FROM users WHERE id = ${owner}`);
+    await db.execute(sql`DELETE FROM tenants WHERE id = ${T}`);
+  }
+}
+
 async function main() {
   const { db, client } = await import('../src/db/index');
   const s = await import('../src/db/schema');
@@ -1533,6 +1686,7 @@ async function main() {
     await sectionQueue(ctx);
     await sectionSuppressionActions(ctx);
     await sectionUnsubscribe(ctx);
+    await sectionIntegration(ctx);
   } catch (err) {
     check('selftest crashed', false, `${String(err)} | cause: ${String((err as { cause?: unknown }).cause ?? '')}`);
   } finally {
