@@ -357,7 +357,7 @@ async function sectionDraft(ctx: Ctx) {
     check(
       'draft: activity agent_drafted (actor null, metadata actor agent:diyaa) and run succeeded with trigger + prompt version',
       acts1.length === 1 && acts1[0]!.actor_user_id === null && acts1[0]!.metadata.actor === 'agent:diyaa' && acts1[0]!.metadata.kind === 'post_call' && acts1[0]!.metadata.suggestionId === r1.suggestionId &&
-        runs1.length === 1 && runs1[0]!.status === 'succeeded' && runs1[0]!.trigger === 'call_transcribed' && runs1[0]!.prompt_version === 'diyaa-draft@2',
+        runs1.length === 1 && runs1[0]!.status === 'succeeded' && runs1[0]!.trigger === 'call_transcribed' && runs1[0]!.prompt_version === 'diyaa-draft@3',
       { acts1, runs1 },
     );
     const sent1 = JSON.stringify((c1.calls[0] as { messages?: unknown })?.messages ?? '');
@@ -878,7 +878,8 @@ async function sectionClassify(ctx: Ctx) {
     // ---- the body never lands in the DB
     const sec = await scenario('Sam');
     const cS = classifier('interested');
-    const rS = await run({ emailId: sec.emailId, entityType: 'deal', entityId: sec.deal, needsReview: false, deps: { create: cS.create, fetchBody: async () => 'SECRET-BODY-123 please send pricing', draft: { create: drafter().create } } });
+    const dS = drafter();
+    const rS = await run({ emailId: sec.emailId, entityType: 'deal', entityId: sec.deal, needsReview: false, deps: { create: cS.create, fetchBody: async () => 'SECRET-BODY-123 please send pricing', draft: { create: dS.create } } });
     const leaks: Record<string, number> = {};
     for (const t of ['email_messages', 'email_classifications', 'agent_runs', 'ai_suggestions', 'activity_logs', 'ai_invocations']) {
       const [r] = (await db.execute(sql`SELECT count(*)::int AS n FROM ${sql.identifier(t)} x WHERE x::text LIKE '%SECRET-BODY-123%'`)) as unknown as Array<{ n: number }>;
@@ -888,6 +889,12 @@ async function sectionClassify(ctx: Ctx) {
       'classify: fetchBody "SECRET-BODY-123" -> sent to the model, found in no table',
       rS.status === 'succeeded' && sentUser(cS.calls).includes('SECRET-BODY-123') && Object.values(leaks).every((n) => n === 0),
       { rS, leaks },
+    );
+    const sentSec = sentUser(dS.calls);
+    check(
+      'classify: the reply draft prompt carries the fetched body in an <inbound_email> block (and the body is still in no table)',
+      rS.action === 'draft' && dS.calls.length === 1 && /<inbound_email>\s*SECRET-BODY-123 please send pricing\s*<\/inbound_email>/.test(sentSec) && (await suggestionsFor(sec.deal)).length === 1,
+      { action: rS.action, n: dS.calls.length, sentSec: sentSec.slice(0, 400) },
     );
 
     // ---- fetch fails
@@ -971,6 +978,86 @@ async function sectionClassify(ctx: Ctx) {
     } finally {
       await db.execute(sql`DELETE FROM agent_runs WHERE id = ${spend!.id}`);
       await runWithSystemContext(A, () => st.updateAgentSettings(A, 'vedaa', { settings: { dailyCostCapUsd: 5 } }, 'selftest'));
+    }
+
+    // ---- I2: first touch on, reply sorting off -> the keyword unsubscribe still lists the sender
+    await runWithSystemContext(A, () =>
+      st.updateAgentSettings(A, 'diyaa', { settings: { skills: { outreach_draft: { enabled: true } }, triggers: { email_received: false, lead_created: true }, firstTouchEnabled: true } }, 'selftest'),
+    );
+    try {
+      const ko = await scenario('Kay');
+      const cKo = classifier('interested');
+      const dKo = drafter();
+      const rKo = await run({ emailId: ko.emailId, entityType: 'deal', entityId: ko.deal, needsReview: false, deps: { create: cKo.create, fetchBody: async () => 'Please unsubscribe me.', draft: { create: dKo.create } } });
+      const clsKo = await classificationOf(ko.emailId);
+      check(
+        'classify: first touch on + email_received off + "please unsubscribe me" -> listed, no Claude call, no draft',
+        rKo.status === 'succeeded' && rKo.label === 'unsubscribe' && rKo.action === 'suppressed' && cKo.calls.length === 0 && dKo.calls.length === 0 && (await listed(ko.email)) &&
+          clsKo?.label === 'unsubscribe' && (await actsFor(ko.deal, 'agent_unsubscribed')).length === 1 && (await suggestionsFor(ko.deal)).length === 0,
+        { rKo, clsKo },
+      );
+      const kn = await scenario('Kent');
+      const cKn = classifier('interested');
+      const rKn = await run({ emailId: kn.emailId, entityType: 'deal', entityId: kn.deal, needsReview: false, deps: { create: cKn.create, fetchBody: async () => 'Sounds good, send the quote.', draft: { create: drafter().create } } });
+      const runKn = (await db.execute(sql`SELECT status, skip_reason FROM agent_runs WHERE tenant_id = ${A} AND skill = 'classify_reply' AND entity_id = ${kn.deal}`)) as unknown as Array<{ status: string; skip_reason: string }>;
+      check(
+        'classify: first touch on + email_received off + neutral reply -> skipped ai_off, no call, not listed, no classification, no hot reply',
+        rKn.status === 'skipped' && rKn.reason === 'ai_off' && cKn.calls.length === 0 && !(await listed(kn.email)) && !(await classificationOf(kn.emailId)) && runKn[0]?.skip_reason === 'ai_off' &&
+          (await actsFor(kn.deal, 'agent_hot_reply')).length === 0,
+        { rKn, runKn },
+      );
+      await runWithSystemContext(A, () => st.updateAgentSettings(A, 'diyaa', { settings: { firstTouchEnabled: false } }, 'selftest'));
+      const kz = await scenario('Kurtis');
+      const rKz = await run({ emailId: kz.emailId, entityType: 'deal', entityId: kz.deal, needsReview: false, deps: { create: classifier('unsubscribe').create, fetchBody: async () => 'Please unsubscribe me.' } });
+      check('classify: first touch off too -> skipped ai_off, not listed', rKz.status === 'skipped' && rKz.reason === 'ai_off' && !(await listed(kz.email)), rKz);
+    } finally {
+      await runWithSystemContext(A, () =>
+        st.updateAgentSettings(A, 'diyaa', { settings: { skills: { outreach_draft: { enabled: false } }, triggers: { email_received: true, lead_created: false }, firstTouchEnabled: false } }, 'selftest'),
+      );
+    }
+
+    // ---- I3: retryable failures throw in the workflow step and are retried; non-retryable ones do not
+    const wf = await import('../src/lib/inngest/workflows/diyaa');
+    const step = { run: <T>(_id: string, fn: () => Promise<T>) => fn(), sleep: async () => {} };
+    const handle = (r: { emailId: string; entityId: string }, deps: NonNullable<Input['deps']>) => {
+      wf.setDiyaaDepsForTest({ classify: { now: fixedNow, fetchBody: async () => 'Fetched body text.', ...deps } });
+      return wf.diyaaOnInboundReceivedHandler({ event: { data: { tenantId: A, emailId: r.emailId, entityType: 'deal', entityId: r.entityId, needsReview: false } }, step }).then(
+        (res) => ({ threw: false as const, res }),
+        (err: unknown) => ({ threw: true as const, err }),
+      );
+    };
+    const runStatus = async (emailId: string) => (await runsFor(emailId))[0]?.status;
+    try {
+      const rt = await scenario('Tara');
+      const boom = async () => { throw new Error('network down'); };
+      const rRt = await run({ emailId: rt.emailId, entityType: 'deal', entityId: rt.deal, needsReview: false, deps: { create: boom as never } });
+      check('classify: transient Claude failure -> failed, retryable true, run failed', rRt.status === 'failed' && rRt.retryable === true && (await runStatus(rt.emailId)) === 'failed', rRt);
+      const hRt = await handle({ emailId: rt.emailId, entityId: rt.deal }, { create: boom as never });
+      check('classify: workflow step throws on a retryable failure', hRt.threw === true, hRt);
+      const retried = await run({ emailId: rt.emailId, entityType: 'deal', entityId: rt.deal, needsReview: false, deps: { create: classifier('other').create } });
+      check('classify: the retry re-claims the failed run and succeeds (one run row)', retried.status === 'succeeded' && (await runsFor(rt.emailId)).length === 1 && (await runStatus(rt.emailId)) === 'succeeded', retried);
+
+      const nr = await scenario('Nora');
+      const refusal = async () => ({ ...msg(JSON.stringify({})), stop_reason: 'refusal' }) as never;
+      const hNr = await handle({ emailId: nr.emailId, entityId: nr.deal }, { create: refusal });
+      check('classify: non-retryable failure (refusal) -> step does not throw, result failed retryable false', hNr.threw === false && hNr.res.status === 'failed' && hNr.res.retryable === false, hNr);
+
+      // A retryable failure of the reply draft inside act(): classification kept, run failed, retry finishes the job.
+      const ad = await scenario('Adam');
+      const rAd = await run({ emailId: ad.emailId, entityType: 'deal', entityId: ad.deal, needsReview: false, deps: { create: classifier('interested').create, draft: { create: boom as never } } });
+      check(
+        'classify: retryable draft failure inside act -> failed + retryable, classification stored, no suggestion, run failed',
+        rAd.status === 'failed' && rAd.retryable === true && (await classificationOf(ad.emailId))?.label === 'interested' && (await suggestionsFor(ad.deal)).length === 0 && (await runStatus(ad.emailId)) === 'failed',
+        rAd,
+      );
+      const rAd2 = await run({ emailId: ad.emailId, entityType: 'deal', entityId: ad.deal, needsReview: false, deps: { create: classifier('interested').create, draft: { create: drafter().create } } });
+      check(
+        'classify: the retry drafts once and records one hot reply',
+        rAd2.status === 'succeeded' && rAd2.action === 'draft' && (await suggestionsFor(ad.deal)).length === 1 && (await actsFor(ad.deal, 'agent_hot_reply')).length === 1 && (await runStatus(ad.emailId)) === 'succeeded',
+        rAd2,
+      );
+    } finally {
+      wf.setDiyaaDepsForTest(null);
     }
 
     // ---- twice

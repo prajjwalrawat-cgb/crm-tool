@@ -34,7 +34,9 @@ export type DraftContext = {
   today: string;
 };
 
-const TAGS = 'draft|subject|classification|events|research|offer_library';
+const TAGS = 'draft|subject|classification|inbound_email|events|research|offer_library';
+/** The fetched reply body is capped here again, whatever the caller passed. */
+const INBOUND_BODY_CAP = 8_000;
 const neutralise = (s: string) =>
   s.replace(new RegExp(`<\\s*\\/\\s*(${TAGS})`, 'gi'), '<\\/$1').replace(new RegExp(`<\\s*(${TAGS})`, 'gi'), '<\\$1');
 const show = (v: unknown) => (v == null || v === '' ? 'unknown' : neutralise(String(v)));
@@ -105,9 +107,12 @@ export async function loadDraftContext(args: {
   sourceRef: string | null;
   recipient: Recipient;
   classification?: { label: ReplyLabel; confidence: number };
+  /** The reply's full text, fetched at run time and held in memory only: user prompt, never stored. */
+  inboundBody?: string;
   now: Date;
 }): Promise<DraftContext> {
-  const { tenantId, kind, entityType, entityId, recipient: r } = args;  const [context, card, offers, owner, org] = await Promise.all([
+  const { tenantId, kind, entityType, entityId, recipient: r } = args;
+  const [context, card, offers, owner, org] = await Promise.all([
     buildContext(tenantId, { type: entityType, id: entityId }),
     entityType === 'deal' ? cardForDeal(tenantId, entityId) : latestCard(tenantId, 'prospect', entityId),
     tenantTransaction((tx) =>
@@ -135,6 +140,8 @@ export async function loadDraftContext(args: {
   const events = context.events.length ? context.events.map((e) => `[${e.eventId}] ${e.at.slice(0, 10)} ${neutralise(e.text)}`).join('\n') : '(nothing in the CRM yet)';
   const blocks = [`<draft>\n${draft}\n</draft>`, `<subject>\n${subject}\n</subject>`];
   if (args.classification) blocks.push(`<classification>\nlabel: ${args.classification.label}\nconfidence: ${args.classification.confidence.toFixed(2)}\n</classification>`);
+  const inbound = kind === 'reply' ? args.inboundBody?.trim().slice(0, INBOUND_BODY_CAP) : undefined;
+  if (inbound) blocks.push(`<inbound_email>\n${neutralise(inbound)}\n</inbound_email>`);
   blocks.push(`<events>\n${events}\n</events>`, `<research>\n${research.text}\n</research>`, 'Write the email draft, following your rules.');
 
   return {

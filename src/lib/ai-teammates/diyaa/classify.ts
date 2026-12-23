@@ -18,19 +18,24 @@ import { loadPrompt } from '../core/prompts';
 import { claimRun, contentHash, finishRun, idempotencyKey } from '../core/runs';
 import { agentActive } from '../core/settings';
 import { createSuggestion } from '../core/suggestions';
-import { releaseKey, runDiyaaDraft, type DraftDeps } from './draft';
+import { firstTouchActive, releaseKey, runDiyaaDraft, type DraftDeps } from './draft';
 import { dealIsOpen } from './recipients';
 import { ClassifyOutputSchema } from './schema';
 import { addSuppression, normaliseEmail } from './suppressions';
 
 /**
- * Diyaa's reply sorting: gate -> load the inbound email -> claim -> cost cap ->
- * fetch the body at run time (snippet on failure) -> one Haiku call -> store
+ * Diyaa's reply sorting: gate -> load the inbound email -> claim -> fetch the
+ * body at run time (snippet on failure) -> cost cap -> one Haiku call -> store
  * the label -> act on it -> finish.
  *
+ * With reply sorting off but first touch on, only the free keyword check for
+ * an unsubscribe runs (no Claude call, no draft): a first-touch recipient who
+ * replies "unsubscribe" must still be listed.
+ *
  * PRIVACY: the fetched body lives only in local variables and the Claude
- * request. It is never written to the DB, logged or put in an error; a fetch
- * failure is recorded as `fetch_failed: <error class>` only.
+ * request and, for a reply draft, the draft's prompt (in memory). It is never
+ * written to the DB, logged or put in an error; a fetch failure is recorded as
+ * `fetch_failed: <error class>` only.
  */
 
 /** Below this the label is treated as `other`. */
@@ -75,7 +80,14 @@ export type ClassifyInput = {
 
 export type ClassifyAction = 'suppressed' | 'ooo_task' | 'draft' | 'none';
 
-export type ClassifyResult = { status: 'succeeded' | 'skipped' | 'failed'; label?: ReplyLabel; action?: ClassifyAction; reason?: string };
+export type ClassifyResult = {
+  status: 'succeeded' | 'skipped' | 'failed';
+  label?: ReplyLabel;
+  action?: ClassifyAction;
+  reason?: string;
+  /** On `failed`: a later retry may succeed (the workflow throws so Inngest retries). */
+  retryable?: boolean;
+};
 
 class NoGmailConnection extends Error {}
 
@@ -112,8 +124,13 @@ async function classify(input: ClassifyInput): Promise<ClassifyResult> {
   const { tenantId, emailId, entityType, entityId, deps = {} } = input;
   const skip = (reason: string): ClassifyResult => ({ status: 'skipped', reason });
 
-  // 1. Gate: classification rides on the follow-up skill's email trigger.
-  if (!(await agentActive(tenantId, 'diyaa', 'followup_draft', 'email_received')).ok) return skip('ai_off');
+  // 1. Gate: classification rides on the follow-up skill's email trigger. Without it, an
+  // active first touch still gets the free keyword unsubscribe check.
+  let keywordOnly = false;
+  if (!(await agentActive(tenantId, 'diyaa', 'followup_draft', 'email_received')).ok) {
+    if (!(await firstTouchActive(tenantId))) return skip('ai_off');
+    keywordOnly = true;
+  }
 
   // 2. The inbound email.
   const [mail] = await tenantTransaction((tx) =>
@@ -134,6 +151,8 @@ async function classify(input: ClassifyInput): Promise<ClassifyResult> {
   const runId = claimed.runId;
 
   let usage: LlmUsage | undefined;
+  /** The fetched body, kept only for the reply draft's prompt; never stored. */
+  let inboundBody = '';
   let fetchError: string | undefined;
   const store = (label: ReplyLabel, confidence: number, bodySource: 'gmail' | 'snippet') => {
     const row = { entityType, entityId, label, confidence, bodySource, runId };
@@ -158,9 +177,11 @@ async function classify(input: ClassifyInput): Promise<ClassifyResult> {
     }
     if (bodySource === 'snippet') text = (mail.snippet ?? '').trim();
 
-    // 5. Cost cap. A capped run gives up its key so the email can be classified later,
-    // but an unsubscribe is honoured now: a free keyword check stands in for Claude.
-    if (!(await checkCap(tenantId, COST_ESTIMATE_USD)).ok) {
+    // 5. Cost cap, or reply sorting off (first touch only). Either way no Claude call is made, but an
+    // unsubscribe is honoured now by a free keyword check. A run that did nothing gives up its key
+    // so the email can be classified later.
+    const capped = !keywordOnly && !(await checkCap(tenantId, COST_ESTIMATE_USD)).ok;
+    if (keywordOnly || capped) {
       const unsubscribe = looksLikeUnsubscribe(text);
       text = '';
       let action: ClassifyAction | undefined;
@@ -168,18 +189,24 @@ async function classify(input: ClassifyInput): Promise<ClassifyResult> {
         await store('unsubscribe', KEYWORD_CONFIDENCE, bodySource);
         action = (await listUnsubscribe(input, mail.sender)).action;
       }
-      await finishRun(tenantId, runId, { status: 'skipped', skipReason: 'cost_cap', error: fetchError, promptVersion: prompt.version });
+      const reason = capped ? 'cost_cap' : 'ai_off';
+      if (keywordOnly && unsubscribe) {
+        await finishRun(tenantId, runId, { status: 'succeeded', error: fetchError, promptVersion: prompt.version });
+        return { status: 'succeeded', label: 'unsubscribe', ...(action && { action }) };
+      }
+      await finishRun(tenantId, runId, { status: 'skipped', skipReason: reason, error: fetchError, promptVersion: prompt.version });
       await releaseKey(tenantId, runId, key);
-      return { status: 'skipped', reason: 'cost_cap', ...(action && { label: 'unsubscribe' as const, action }) };
+      return { status: 'skipped', reason, ...(action && { label: 'unsubscribe' as const, action }) };
     }
 
     // 6. One Haiku call.
     const res = await callStructured({ model: fastModel(), system: prompt.text, user: emailBlock(text), schema: ClassifyOutputSchema, maxTokens: 1_000, effort: 'low', create: deps.create });
+    if (bodySource === 'gmail') inboundBody = text;
     text = '';
     usage = res.usage;
     if (!res.ok) {
       await finishRun(tenantId, runId, { status: 'failed', error: `${res.error}: ${res.message}`.slice(0, 1000), usage, promptVersion: prompt.version });
-      return { status: 'failed', reason: res.error };
+      return { status: 'failed', reason: res.error, retryable: res.retryable };
     }
     const out = res.data;
     // Low confidence means `other`, except unsubscribe: listing an address is always the safe side.
@@ -188,8 +215,10 @@ async function classify(input: ClassifyInput): Promise<ClassifyResult> {
     // 7. Store the label (never the body).
     await store(label, out.confidence, bodySource);
 
-    // 8. Act.
-    const result = await act({ input, label, confidence: out.confidence, returnDate: out.return_date, sender: mail.sender, snippet: mail.snippet ?? '', runId, now: (deps.now ?? (() => new Date()))() });
+    // 8. Act. A retryable draft failure throws, so the run is marked failed and re-claimed on retry
+    // (everything act() does is safe to repeat: the suppression upsert, the OOO suggestion dedup, the keyed draft run).
+    const result = await act({ input, label, confidence: out.confidence, returnDate: out.return_date, sender: mail.sender, snippet: mail.snippet ?? '', inboundBody, runId, now: (deps.now ?? (() => new Date()))() });
+    inboundBody = '';
 
     // 9.
     await finishRun(tenantId, runId, { status: 'succeeded', error: fetchError, usage, promptVersion: prompt.version });
@@ -201,7 +230,7 @@ async function classify(input: ClassifyInput): Promise<ClassifyResult> {
     } catch (finishErr) {
       captureError(finishErr, { category: 'ai-teammates.diyaa.classify.finish', retryable: false, fields: { runId } });
     }
-    return { status: 'failed', reason: 'error' };
+    return { status: 'failed', reason: 'error', retryable: true };
   }
 }
 
@@ -224,6 +253,7 @@ async function act(a: {
   returnDate: string | null;
   sender: string | null;
   snippet: string;
+  inboundBody: string;
   runId: string;
   now: Date;
 }): Promise<{ action: ClassifyAction; reason?: string }> {
@@ -265,7 +295,8 @@ async function act(a: {
   }
 
   if (!DRAFT_LABELS.has(a.label)) return { action: 'none' };
-  const draft = await runDiyaaDraft({ tenantId, kind: 'reply', entityType: 'deal', entityId, sourceRef: emailId, classification: { label: a.label, confidence: a.confidence }, deps: deps.draft });
+  const draft = await runDiyaaDraft({ tenantId, kind: 'reply', entityType: 'deal', entityId, sourceRef: emailId, classification: { label: a.label, confidence: a.confidence }, inboundBody: a.inboundBody || undefined, deps: deps.draft });
+  if (draft.status === 'failed' && draft.retryable) throw new Error(`draft failed (retryable): ${draft.reason ?? 'error'}`);
 
   if (HOT_LABELS.has(a.label)) {
     await tenantTransaction((tx) =>

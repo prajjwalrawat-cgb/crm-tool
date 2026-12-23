@@ -87,9 +87,15 @@ export const diyaaDraft = inngest.createFunction(
 export async function diyaaOnInboundReceivedHandler(args: { event: { data: InboundReceived }; step: LocalStepAPI }) {
   const { tenantId, emailId, entityType, entityId, needsReview } = args.event.data;
   return await runWithTrace({ origin: 'workflow', name: 'diyaa-on-inbound-received' }, async () => {
-    const r = await args.step.run('classify', async () =>
-      runWithSystemContext(tenantId, () => runClassifyReply({ tenantId, emailId, entityType, entityId, needsReview, deps: testDeps?.classify })),
-    );
+    // A retryable failure throws inside the step so Inngest retries it (claimRun re-claims a failed run).
+    const r = await args.step.run('classify', async () => {
+      const res = await runWithSystemContext(tenantId, () => runClassifyReply({ tenantId, emailId, entityType, entityId, needsReview, deps: testDeps?.classify }));
+      if (res.status === 'failed' && res.retryable) {
+        incr('diyaa.classify.run', 1, { status: 'retry' });
+        throw new Error(`diyaa-classify: ${res.reason ?? 'retryable failure'}`);
+      }
+      return res;
+    });
     incr('diyaa.classify.run', 1, { status: r.status });
     return r;
   });

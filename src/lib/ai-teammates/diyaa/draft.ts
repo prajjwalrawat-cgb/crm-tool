@@ -72,7 +72,19 @@ export type DraftResult = {
   retryable?: boolean;
 };
 
-type DraftArgs = DraftRequest & { classification?: { label: ReplyLabel; confidence: number }; deps?: DraftDeps };
+type DraftArgs = DraftRequest & {
+  classification?: { label: ReplyLabel; confidence: number };
+  /** Reply drafts only: the inbound email's fetched text. In-memory; goes into the prompt and nowhere else. */
+  inboundBody?: string;
+  deps?: DraftDeps;
+};
+
+/** First-touch drafting is on: the outreach skill's lead trigger and the first-touch switch. */
+export async function firstTouchActive(tenantId: string): Promise<boolean> {
+  if (!(await agentActive(tenantId, 'diyaa', 'outreach_draft', 'lead_created')).ok) return false;
+  const { settings } = await getAgentSettings(tenantId, 'diyaa');
+  return !!settings.firstTouchEnabled;
+}
 
 export async function runDiyaaDraft(req: DraftArgs): Promise<DraftResult> {
   return runWithSystemContext(req.tenantId, () => draft(req));
@@ -152,7 +164,7 @@ async function draft(args: DraftArgs): Promise<DraftResult> {
     }
 
     // 5. Context, research card, offerings, sender.
-    const ctx = await loadDraftContext({ tenantId, kind, entityType, entityId, sourceRef, recipient: r, classification, now: now() });
+    const ctx = await loadDraftContext({ tenantId, kind, entityType, entityId, sourceRef, recipient: r, classification, inboundBody: args.inboundBody, now: now() });
     const checkCtx = { kind, allowedEventIds: ctx.allowedEventIds, allowedUrls: ctx.allowedUrls, offers: ctx.offers, today: ctx.today };
 
     // 6. One call; on a soft failure, one more with the errors fed back.
