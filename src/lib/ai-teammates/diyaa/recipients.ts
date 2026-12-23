@@ -27,6 +27,9 @@ export type Recipient = {
 export type RecipientSkip = { skip: 'no_recipient' | 'deal_closed' | 'not_found' };
 
 const CLOSED_STAGES = new Set(['won', 'lost']);
+
+/** A deal Diyaa may act on: not won, lost or deleted. */
+export const dealIsOpen = (d: { stage: string; deletedAt: Date | null }) => !d.deletedAt && !CLOSED_STAGES.has(d.stage);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const fullName = (first: string | null, last: string | null) => [first, last].filter((x) => x && x.trim()).join(' ').trim() || null;
@@ -49,7 +52,7 @@ export async function resolveRecipient(tx: Tx, req: RecipientRequest): Promise<R
     .where(and(eq(deals.tenantId, req.tenantId), eq(deals.id, req.entityId)))
     .limit(1);
   if (!deal) return { skip: 'not_found' };
-  if (deal.deletedAt || CLOSED_STAGES.has(deal.stage)) return { skip: 'deal_closed' };
+  if (!dealIsOpen(deal)) return { skip: 'deal_closed' };
   const base = { companyId: deal.companyId, prospectId: null, dealId: deal.id, ownerId: deal.ownerId };
 
   if (req.kind === 'reply') {

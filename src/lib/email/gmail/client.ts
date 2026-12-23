@@ -12,9 +12,11 @@ import {
  * Thin fetch wrapper over the Gmail REST API + Google OAuth2. No `googleapis`
  * dependency — plain HTTPS calls, so nothing heavy enters the bundle.
  *
- * Privacy: message reads use `format=metadata` (From/To/Cc/Subject headers +
- * Gmail's own short `snippet`), so full bodies and attachments are NEVER
- * downloaded, let alone stored.
+ * Privacy: sync reads use `format=metadata` (From/To/Cc/Subject headers +
+ * Gmail's own short `snippet`), so sync never downloads full bodies or
+ * attachments. The one exception is `getMessageBodyText`, used by Diyaa's
+ * reply sorting at run time: it returns the body text to the caller, which
+ * keeps it in memory for one classification call and never stores or logs it.
  */
 
 const AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
@@ -234,4 +236,74 @@ export async function getMessageMetadata(
     to: parseAddressList(headerValue(headers, 'To')),
     cc: parseAddressList(headerValue(headers, 'Cc')),
   };
+}
+
+/* ------------------------------------------------- run-time body fetch (Diyaa) */
+
+/** Longest body text handed to the classifier. */
+export const BODY_TEXT_MAX = 8_000;
+
+type GmailPart = {
+  mimeType?: string;
+  filename?: string;
+  body?: { data?: string; attachmentId?: string };
+  parts?: GmailPart[];
+};
+
+/** Depth-first: the first inline (non-attachment) part of this MIME type. */
+function findPart(part: GmailPart | undefined, mimeType: string): GmailPart | null {
+  if (!part) return null;
+  if (part.mimeType?.toLowerCase() === mimeType && part.body?.data && !part.filename) return part;
+  for (const p of part.parts ?? []) {
+    const hit = findPart(p, mimeType);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', '#39': "'" };
+
+/** HTML -> plain text, dropping style/script and quoted (blockquote) history. */
+function htmlToText(html: string): string {
+  return html
+    .replace(/<(style|script|head)[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<blockquote[^>]*>[\s\S]*?<\/blockquote>/gi, '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|tr|h\d)>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&(#39|[a-z]+);/gi, (m, name: string) => ENTITIES[name.toLowerCase()] ?? m);
+}
+
+/** Drop `>` quoted lines and everything from an "On … wrote:" line (one or two lines long). */
+export function stripQuotedHistory(text: string): string {
+  const lines = text.replace(/\r\n?/g, '\n').split('\n');
+  const kept: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i]!.trim();
+    if (/^On\s.+\swrote:$/i.test(t)) break;
+    if (/^On\s/i.test(t) && /\swrote:$/i.test(`${t} ${(lines[i + 1] ?? '').trim()}`)) break;
+    if (t.startsWith('>')) continue;
+    kept.push(lines[i]!);
+  }
+  return kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/** The readable body of a Gmail `format=full` payload: text/plain, else stripped text/html. */
+export function extractBodyText(payload: GmailPart | undefined): string {
+  const plain = findPart(payload, 'text/plain');
+  const html = plain ? null : findPart(payload, 'text/html');
+  const data = (plain ?? html)?.body?.data;
+  if (!data) return '';
+  const decoded = Buffer.from(data, 'base64url').toString('utf8');
+  return stripQuotedHistory(html ? htmlToText(decoded) : decoded).slice(0, BODY_TEXT_MAX);
+}
+
+/**
+ * Fetch one message's body text at run time (`format=full`), quoted history
+ * stripped, capped at BODY_TEXT_MAX characters. The caller must keep the result
+ * in memory only. Never logged here; errors carry the request path, not content.
+ */
+export async function getMessageBodyText(accessToken: string, id: string): Promise<string> {
+  const j = await gmailGet<{ payload?: GmailPart }>(accessToken, `/messages/${encodeURIComponent(id)}?format=full`);
+  return extractBodyText(j.payload);
 }

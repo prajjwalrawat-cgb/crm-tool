@@ -120,6 +120,39 @@ async function main() {
   check('DraftOutputSchema rejects a bad date format', !sch.DraftOutputSchema.safeParse({ ...good, next_step: { text: 'x', date: '30/12/2026' } }).success);
   check('ClassifyOutputSchema: label enum + nullable date', sch.ClassifyOutputSchema.safeParse({ label: 'ooo', confidence: 0.9, return_date: null, reasoning: 'auto reply' }).success && !sch.ClassifyOutputSchema.safeParse({ label: 'maybe', confidence: 0.9, return_date: null, reasoning: '' }).success);
   check('prompts load with current versions', loadPrompt('diyaa/prompts/draft.md').version === 'diyaa-draft@2' && loadPrompt('diyaa/prompts/classify.md').version === 'diyaa-classify@1');
+  // Task 7: run-time Gmail body fetch (stubbed fetch, fixture payload)
+  const gm = await import('../src/lib/email/gmail/client');
+  const b64u = (t: string) => Buffer.from(t, 'utf8').toString('base64url');
+  const realFetch = globalThis.fetch;
+  const seenUrls: string[] = [];
+  const serve = (payload: unknown) => {
+    globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
+      seenUrls.push(`${String(url)} ${(init?.headers as Record<string, string> | undefined)?.Authorization ?? ''}`);
+      return new Response(JSON.stringify({ id: 'm1', payload }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+  };
+  try {
+    const plain = 'Hi Asha,\nYes — send the ₹ quote? Thanks!\n> quoted inline line\nRegards, Ravi\n\nOn Mon, 22 Dec 2026 at 10:00, Asha <asha@acme.com> wrote:\nearlier text\n> more earlier';
+    serve({
+      mimeType: 'multipart/mixed',
+      parts: [
+        { mimeType: 'multipart/alternative', parts: [{ mimeType: 'text/plain', body: { data: b64u(plain) } }, { mimeType: 'text/html', body: { data: b64u('<p>HTML VERSION</p>') } }] },
+        { mimeType: 'application/pdf', filename: 'a.pdf', body: { attachmentId: 'x' } },
+      ],
+    });
+    const body = await gm.getMessageBodyText('tok-1', 'm1');
+    check('gmail body: plain part extracted (nested multipart, utf-8 base64url)', body.includes('Yes — send the ₹ quote? Thanks!') && body.includes('Regards, Ravi') && !body.includes('HTML VERSION'), body);
+    check('gmail body: quoted ">" lines and "On … wrote:" tail removed', !body.includes('quoted inline') && !body.includes('wrote:') && !body.includes('earlier text') && !body.includes('more earlier'), body);
+    check('gmail body: format=full with the bearer token', /\/messages\/m1\?format=full Bearer tok-1$/.test(seenUrls.at(-1) ?? ''), seenUrls.at(-1));
+    serve({ mimeType: 'text/plain', body: { data: b64u('a'.repeat(9000)) } });
+    const long = await gm.getMessageBodyText('tok-1', 'm1');
+    check('gmail body: 9,000-char body capped to 8,000', long.length === 8000, long.length);
+    serve({ mimeType: 'multipart/alternative', parts: [{ mimeType: 'text/html', body: { data: b64u('<style>p{color:red}</style><div>Call me &amp; Bob<br>tomorrow</div><blockquote>old thread</blockquote>') } }] });
+    const html = await gm.getMessageBodyText('tok-1', 'm1');
+    check('gmail body: html-only falls back to stripped text', html.includes('Call me & Bob') && html.includes('tomorrow') && !html.includes('<') && !html.includes('color:red') && !html.includes('old thread'), html);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
   console.log(`diyaa: ${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
 }

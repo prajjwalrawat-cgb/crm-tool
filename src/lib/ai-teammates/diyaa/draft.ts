@@ -254,7 +254,7 @@ async function draft(args: DraftArgs): Promise<DraftResult> {
 }
 
 /** Same as vedaa/research.ts: a cost-cap skip keeps its audit row but frees the key. */
-async function releaseKey(tenantId: string, runId: string, key: string): Promise<void> {
+export async function releaseKey(tenantId: string, runId: string, key: string): Promise<void> {
   await tenantTransaction((tx) =>
     tx
       .update(agentRuns)

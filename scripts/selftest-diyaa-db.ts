@@ -683,6 +683,233 @@ async function sectionSend(ctx: Ctx) {
   }
 }
 
+async function sectionClassify(ctx: Ctx) {
+  const { A, inTenant, s, db } = ctx;
+  const { runWithSystemContext } = await import('../src/lib/db-context');
+  const st = await import('../src/lib/ai-teammates/core/settings');
+  const { runClassifyReply } = await import('../src/lib/ai-teammates/diyaa/classify');
+  type Msg = import('@anthropic-ai/sdk').default.Message;
+  type Input = Parameters<typeof runClassifyReply>[0];
+
+  const stamp = Date.now();
+  await db.execute(sql`INSERT INTO organization_settings (tenant_id) VALUES (${A}) ON CONFLICT (tenant_id) DO NOTHING`);
+  await db.execute(sql`UPDATE organization_settings SET ai_enabled = true WHERE tenant_id = ${A}`);
+  await runWithSystemContext(A, () => st.updateAgentSettings(A, 'vedaa', { settings: { dailyCostCapUsd: 5 } }, 'selftest'));
+  await runWithSystemContext(A, () =>
+    st.updateAgentSettings(A, 'diyaa', { enabled: true, settings: { skills: { followup_draft: { enabled: true } }, triggers: { email_received: true } } }, 'selftest'),
+  );
+
+  const owner = `zz_diy_cown_${stamp}`;
+  await db.insert(s.users).values({ id: owner, email: `${owner}@example.test`, firstName: 'Asha', lastName: 'Rao' });
+  try {
+    await inTenant(A, (tx) => tx.insert(s.memberships).values({ tenantId: A, userId: owner, role: 'member' }));
+    const [co] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.companies).values({ tenantId: A, name: `Classify Co ${stamp}` } as never).returning());
+    const mkContact = async (email: string, first: string) =>
+      (await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.contacts).values({ tenantId: A, companyId: co!.id, firstName: first, lastName: 'K', email }).returning()))[0]!.id;
+    const mkDeal = async (primary: string) => {
+      const [d] = await inTenant<Array<{ id: string }>>(A, (tx) =>
+        tx.insert(s.deals).values({ tenantId: A, name: `Cls deal ${Math.random().toString(36).slice(2, 8)}`, stage: 'proposal', companyId: co!.id, ownerId: owner, expectedCloseDate: '2027-03-31' } as never).returning(),
+      );
+      await inTenant(A, (tx) => tx.insert(s.dealContacts).values({ tenantId: A, dealId: d!.id, contactId: primary, isPrimary: true }));
+      return d!.id;
+    };
+    const mkInbound = async (o: { entityType: 'deal' | 'contact'; entityId: string; sender: string; needsReview?: boolean; direction?: string }) =>
+      (await inTenant<Array<{ id: string }>>(A, (tx) =>
+        tx
+          .insert(s.emailMessages)
+          .values({
+            tenantId: A, actorUserId: owner, provider: 'gmail', direction: o.direction ?? 'inbound', status: 'received', subject: 'Pipe quote', textBody: 'Stored snippet: thanks for the quote',
+            sender: o.sender, toRecipients: [`${owner}@example.test`], entityType: o.entityType, entityId: o.entityId, providerMessageId: `gm-${Math.random()}`,
+            metadata: { needsReview: o.needsReview ?? false },
+          } as never)
+          .returning(),
+      ))[0]!.id;
+
+    const msg = (text: string, model = 'stub-haiku') =>
+      ({
+        id: 'm', type: 'message', role: 'assistant', model, stop_reason: 'end_turn', content: [{ type: 'text', text }],
+        usage: { input_tokens: 400, output_tokens: 60, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, server_tool_use: null },
+      }) as unknown as Msg;
+    const classifier = (label: string, confidence = 0.9, returnDate: string | null = null) => {
+      const calls: unknown[] = [];
+      const create = async (p: unknown) => {
+        calls.push(p);
+        return msg(JSON.stringify({ label, confidence, return_date: returnDate, reasoning: 'stub' }));
+      };
+      return { calls, create };
+    };
+    const tomorrow = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10);
+    const drafter = () => {
+      const calls: unknown[] = [];
+      const create = async (p: unknown) => {
+        calls.push(p);
+        const user = String(((p as { messages: Array<{ content: unknown }> }).messages[0]?.content) ?? '');
+        const ev = /\[((?:call|deal|note|email|prospect|stage_change):[0-9a-f-]{36})\]/.exec(user)?.[1] ?? 'none';
+        return msg(
+          JSON.stringify({
+            subject: 'Re: Pipe quote', body: 'Thanks, happy to share the quote.', claims: [{ text: 'They asked for a quote.', event_id: ev }], about_us: [], hook: null,
+            cta: 'Friday call?', next_step: { text: 'Send quote', date: tomorrow }, reasoning: 'Reply.', confidence: 0.8,
+          }),
+          'stub-sonnet',
+        );
+      };
+      return { calls, create };
+    };
+    const sentUser = (calls: unknown[]) => String(((calls[0] as { messages?: Array<{ content: unknown }> })?.messages?.[0]?.content) ?? '');
+    const fixedNow = () => new Date('2026-12-23T06:00:00Z');
+    const run = (i: Omit<Input, 'tenantId' | 'deps'> & { deps: NonNullable<Input['deps']> }) =>
+      runClassifyReply({ tenantId: A, ...i, deps: { now: fixedNow, fetchBody: async () => 'Fetched body text.', ...i.deps } });
+    const classificationOf = async (emailId: string) =>
+      ((await db.execute(sql`SELECT label, confidence, body_source, run_id FROM email_classifications WHERE tenant_id = ${A} AND email_id = ${emailId}`)) as unknown as Array<{ label: string; confidence: number; body_source: string; run_id: string }>)[0];
+    type SugRow = { id: string; status: string; suggestion_type: string; field: string | null; suggested_value: Record<string, string> | null; payload: Record<string, any>; evidence: Array<Record<string, string>> }; // eslint-disable-line @typescript-eslint/no-explicit-any
+    const suggestionsFor = async (entityId: string) =>
+      (await db.execute(sql`SELECT id, status, suggestion_type, field, suggested_value, payload, evidence FROM ai_suggestions WHERE tenant_id = ${A} AND entity_id = ${entityId} ORDER BY created_at`)) as unknown as SugRow[];
+    const actsFor = async (entityId: string, action: string) =>
+      (await db.execute(sql`SELECT actor_user_id, metadata FROM activity_logs WHERE tenant_id = ${A} AND entity_id = ${entityId} AND action = ${action}`)) as unknown as Array<{ actor_user_id: string | null; metadata: Record<string, unknown> }>;
+    const runsFor = async (emailId: string) =>
+      (await db.execute(sql`SELECT id, status, skill, trigger, error, prompt_version FROM agent_runs WHERE tenant_id = ${A} AND skill = 'classify_reply' AND idempotency_key LIKE ${`%:${emailId}:%`}`)) as unknown as Array<{ id: string; status: string; skill: string; trigger: string; error: string | null; prompt_version: string | null }>;
+    const scenario = async (first: string, opts: { needsReview?: boolean } = {}) => {
+      const email = `${first.toLowerCase()}@acme.test`;
+      const contact = await mkContact(email, first);
+      const deal = await mkDeal(contact);
+      const emailId = await mkInbound({ entityType: 'deal', entityId: deal, sender: email, needsReview: opts.needsReview });
+      return { email, contact, deal, emailId };
+    };
+
+    // ---- unsubscribe
+    const u = await scenario('Una');
+    const [pend] = await inTenant<Array<{ id: string }>>(A, (tx) =>
+      tx.insert(s.aiSuggestions).values({ tenantId: A, entityType: 'deal', entityId: u.deal, sourceType: 'agent', sourceId: `cls-${stamp}`, confidence: 0.8, model: 'stub', agentKey: 'diyaa', suggestionType: 'email_draft', payload: { to: { email: ' Una@Acme.test', name: 'Una' }, subject: 's', body: 'b' } } as never).returning({ id: s.aiSuggestions.id }),
+    );
+    const cU = classifier('unsubscribe');
+    const rU = await run({ emailId: u.emailId, entityType: 'deal', entityId: u.deal, needsReview: false, deps: { create: cU.create, draft: { create: drafter().create } } });
+    const supU = (await db.execute(sql`SELECT reason, source, source_ref, created_by FROM email_suppressions WHERE tenant_id = ${A} AND email = ${u.email}`)) as unknown as Array<Record<string, string>>;
+    const sU = await suggestionsFor(u.deal);
+    check(
+      'classify: unsubscribe -> listed (reply source), pending draft to that address superseded, no new draft',
+      rU.status === 'succeeded' && rU.label === 'unsubscribe' && rU.action === 'suppressed' && supU.length === 1 && supU[0]!.reason === 'unsubscribe' && supU[0]!.source === 'reply' &&
+        supU[0]!.source_ref === u.emailId && supU[0]!.created_by === 'agent:diyaa' && sU.length === 1 && sU[0]!.id === pend!.id && sU[0]!.status === 'superseded',
+      { rU, supU, sU: sU.map((x) => [x.id, x.status]) },
+    );
+    const actU = await actsFor(u.deal, 'agent_unsubscribed');
+    const clsU = await classificationOf(u.emailId);
+    const runU = await runsFor(u.emailId);
+    check(
+      'classify: agent_unsubscribed activity, classification row (gmail body), run succeeded with classify prompt version',
+      actU.length === 1 && actU[0]!.metadata.actor === 'agent:diyaa' && clsU?.label === 'unsubscribe' && clsU.body_source === 'gmail' && runU.length === 1 && runU[0]!.status === 'succeeded' &&
+        runU[0]!.trigger === 'email_received' && runU[0]!.prompt_version === 'diyaa-classify@1' && clsU.run_id === runU[0]!.id,
+      { actU, clsU, runU },
+    );
+    check('classify: haiku model, body inside <email>', (cU.calls[0] as { model?: string })?.model === 'claude-haiku-5-5' && /<email>\s*Fetched body text\.\s*<\/email>/.test(sentUser(cU.calls)), sentUser(cU.calls));
+
+    // ---- ooo with a date
+    const o = await scenario('Olga');
+    const rO = await run({ emailId: o.emailId, entityType: 'deal', entityId: o.deal, needsReview: false, deps: { create: classifier('ooo', 0.95, '2026-12-29').create } });
+    const sO = await suggestionsFor(o.deal);
+    check(
+      'classify: ooo with return_date 2026-12-29 -> follow_up_task due 2026-12-30 with email evidence',
+      rO.status === 'succeeded' && rO.action === 'ooo_task' && sO.length === 1 && sO[0]!.suggestion_type === 'field_update' && sO[0]!.field === 'follow_up_task' &&
+        sO[0]!.suggested_value?.due_date === '2026-12-30' && sO[0]!.suggested_value?.title === 'Follow up with Olga K (back from out-of-office)' &&
+        sO[0]!.evidence[0]?.event_id === `email:${o.emailId}` && sO[0]!.evidence[0]?.quote === 'Stored snippet: thanks for the quote',
+      { rO, sO },
+    );
+    // ---- ooo without a date
+    const o2 = await scenario('Omar');
+    const rO2 = await run({ emailId: o2.emailId, entityType: 'deal', entityId: o2.deal, needsReview: false, deps: { create: classifier('ooo', 0.95, null).create } });
+    const sO2 = await suggestionsFor(o2.deal);
+    check('classify: ooo without a date -> due today + 7', rO2.action === 'ooo_task' && sO2[0]?.suggested_value?.due_date === '2026-12-30' && sO2.length === 1, { rO2, sO2 });
+
+    // ---- interested
+    const i1 = await scenario('Ivan');
+    const dI = drafter();
+    const rI = await run({ emailId: i1.emailId, entityType: 'deal', entityId: i1.deal, needsReview: false, deps: { create: classifier('interested').create, draft: { create: dI.create } } });
+    const sI = await suggestionsFor(i1.deal);
+    const hotI = await actsFor(i1.deal, 'agent_hot_reply');
+    check(
+      'classify: interested -> reply draft with classification interested + agent_hot_reply',
+      rI.status === 'succeeded' && rI.action === 'draft' && sI.length === 1 && sI[0]!.suggestion_type === 'email_draft' && sI[0]!.payload.kind === 'reply' &&
+        sI[0]!.payload.classification?.label === 'interested' && sI[0]!.payload.inReplyToEmailId === i1.emailId && hotI.length === 1 && hotI[0]!.metadata.actor === 'agent:diyaa',
+      { rI, sI, hotI },
+    );
+
+    // ---- other, and low confidence
+    const x = await scenario('Xena');
+    const rX = await run({ emailId: x.emailId, entityType: 'deal', entityId: x.deal, needsReview: false, deps: { create: classifier('other').create, draft: { create: drafter().create } } });
+    check('classify: other -> nothing', rX.status === 'succeeded' && rX.action === 'none' && (await suggestionsFor(x.deal)).length === 0 && (await classificationOf(x.emailId))?.label === 'other', rX);
+    const l = await scenario('Lara');
+    const dL = drafter();
+    const rL = await run({ emailId: l.emailId, entityType: 'deal', entityId: l.deal, needsReview: false, deps: { create: classifier('interested', 0.5).create, draft: { create: dL.create } } });
+    const clsL = await classificationOf(l.emailId);
+    check(
+      'classify: confidence 0.5 interested -> other, nothing',
+      rL.label === 'other' && rL.action === 'none' && clsL?.label === 'other' && dL.calls.length === 0 && (await suggestionsFor(l.deal)).length === 0 && (await actsFor(l.deal, 'agent_hot_reply')).length === 0,
+      { rL, clsL },
+    );
+
+    // ---- the body never lands in the DB
+    const sec = await scenario('Sam');
+    const cS = classifier('interested');
+    const rS = await run({ emailId: sec.emailId, entityType: 'deal', entityId: sec.deal, needsReview: false, deps: { create: cS.create, fetchBody: async () => 'SECRET-BODY-123 please send pricing', draft: { create: drafter().create } } });
+    const leaks: Record<string, number> = {};
+    for (const t of ['email_messages', 'email_classifications', 'agent_runs', 'ai_suggestions', 'activity_logs', 'ai_invocations']) {
+      const [r] = (await db.execute(sql`SELECT count(*)::int AS n FROM ${sql.identifier(t)} x WHERE x::text LIKE '%SECRET-BODY-123%'`)) as unknown as Array<{ n: number }>;
+      leaks[t] = r!.n;
+    }
+    check(
+      'classify: fetchBody "SECRET-BODY-123" -> sent to the model, found in no table',
+      rS.status === 'succeeded' && sentUser(cS.calls).includes('SECRET-BODY-123') && Object.values(leaks).every((n) => n === 0),
+      { rS, leaks },
+    );
+
+    // ---- fetch fails
+    const f = await scenario('Fred');
+    const cF = classifier('not_now');
+    const rF = await run({
+      emailId: f.emailId, entityType: 'deal', entityId: f.deal, needsReview: false,
+      deps: { create: cF.create, fetchBody: async () => { throw new TypeError('SECRET-ERR-456 network down'); }, draft: { create: drafter().create } },
+    });
+    const runF = await runsFor(f.emailId);
+    const errLeak = (await db.execute(sql`SELECT count(*)::int AS n FROM agent_runs x WHERE x::text LIKE '%SECRET-ERR-456%'`)) as unknown as Array<{ n: number }>;
+    check(
+      'classify: fetchBody throws -> snippet used, body_source snippet, run error is the class name only',
+      rF.status === 'succeeded' && (await classificationOf(f.emailId))?.body_source === 'snippet' && sentUser(cF.calls).includes('Stored snippet: thanks for the quote') &&
+        runF[0]?.error === 'fetch_failed: TypeError' && errLeak[0]!.n === 0,
+      { rF, runF },
+    );
+
+    // ---- needsReview
+    const n = await scenario('Nina', { needsReview: true });
+    const dN = drafter();
+    const rN = await run({ emailId: n.emailId, entityType: 'deal', entityId: n.deal, needsReview: true, deps: { create: classifier('interested').create, draft: { create: dN.create } } });
+    check(
+      'classify: needsReview interested -> classified, no draft, no hot reply',
+      rN.status === 'succeeded' && rN.label === 'interested' && rN.action === 'none' && (await classificationOf(n.emailId))?.label === 'interested' && dN.calls.length === 0 &&
+        (await suggestionsFor(n.deal)).length === 0 && (await actsFor(n.deal, 'agent_hot_reply')).length === 0,
+      rN,
+    );
+
+    // ---- contact-only unsubscribe
+    const cc = await mkContact('cora@acme.test', 'Cora');
+    const eC = await mkInbound({ entityType: 'contact', entityId: cc, sender: 'Cora@Acme.test' });
+    const rC = await run({ emailId: eC, entityType: 'contact', entityId: cc, needsReview: false, deps: { create: classifier('unsubscribe').create } });
+    const supC = (await db.execute(sql`SELECT 1 FROM email_suppressions WHERE tenant_id = ${A} AND email = 'cora@acme.test'`)) as unknown as unknown[];
+    check('classify: contact-only unsubscribe -> still listed', rC.action === 'suppressed' && supC.length === 1 && (await actsFor(cc, 'agent_unsubscribed')).length === 1, rC);
+
+    // ---- twice
+    const cT = classifier('other');
+    const again = await run({ emailId: x.emailId, entityType: 'deal', entityId: x.deal, needsReview: false, deps: { create: cT.create } });
+    check('classify: the same email twice -> one run, no second call', again.status === 'skipped' && (await runsFor(x.emailId)).length === 1 && cT.calls.length === 0, again);
+
+    // ---- outbound
+    const ob = await mkInbound({ entityType: 'contact', entityId: cc, sender: `${owner}@example.test`, direction: 'outbound' });
+    const cOb = classifier('other');
+    const rOb = await run({ emailId: ob, entityType: 'contact', entityId: cc, needsReview: false, deps: { create: cOb.create } });
+    check('classify: outbound email -> skipped not_inbound, no run', rOb.status === 'skipped' && rOb.reason === 'not_inbound' && cOb.calls.length === 0 && (await runsFor(ob)).length === 0, rOb);
+  } finally {
+    await db.execute(sql`DELETE FROM users WHERE id = ${owner}`);
+  }
+}
+
 async function main() {
   const { db, client } = await import('../src/db/index');
   const s = await import('../src/db/schema');
@@ -704,6 +931,7 @@ async function main() {
     await sectionHookReuse(ctx);
     await sectionDraft(ctx);
     await sectionSend(ctx);
+    await sectionClassify(ctx);
   } catch (err) {
     check('selftest crashed', false, `${String(err)} | cause: ${String((err as { cause?: unknown }).cause ?? '')}`);
   } finally {
