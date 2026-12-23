@@ -199,7 +199,7 @@ Diyaa drafts emails into the AI suggestions queue. She drafts a follow-up after 
 - Triggers: a call summary, a new inbound reply, a daily idle check (up to 50 drafts per workspace per day), and a finished Vedaa research card on a prospect.
 - Reply sorting: each reply is labelled (interested, meeting request, not now, objection, wrong person, out of office, unsubscribe, other). An unsubscribe reply adds the address to the do-not-email list. Interested and meeting-request replies get a reply draft and a "hot reply" reminder in Today's Focus.
 - Cost: shares the workspace daily cap with Vedaa. Drafts use Sonnet, sorting uses Haiku. Over the cap, runs are skipped and logged.
-- Privacy: replies are read only for reps with Gmail connected. The full body is fetched when the run happens (capped at 8,000 characters) and is never stored, only the label.
+- Privacy: the full reply body is read only when the rep has Gmail connected; otherwise Diyaa works from the stored snippet. The body is fetched when the run happens (capped at 8,000 characters), used for the label and the reply draft's prompt, and never stored, only the label.
 - Environment: `UNSUBSCRIBE_SECRET` (signs unsubscribe links). First-touch drafts are refused without it. See `.env.example`.
 - Migration `0086` runs in the build chain and is inert until a workspace turns Diyaa on.
 - Tests: `pnpm selftest:diyaa` (pure) and `pnpm selftest:diyaa-db` (test database, never production). No test calls Claude, Gmail or a real mail provider.

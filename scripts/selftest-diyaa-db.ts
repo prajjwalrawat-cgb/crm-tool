@@ -1258,6 +1258,14 @@ async function sectionTriggers(ctx: Ctx) {
     check('idle cron: a deal already drafted for this idle period -> none', !idleTargets.includes(drafted));
     check('idle cron: lost and ownerless deals -> none', !idleTargets.includes(lost!.id) && !idleTargets.includes(noOwner!.id));
 
+    // A 'running' idle run hides its deal only while fresh; a stale claim (a crashed run) lets the deal back in.
+    const staleRun = await mkDeal(tContact, new Date(Date.now() - 400 * DAY));
+    const freshRun = await mkDeal(tContact, new Date(Date.now() - 401 * DAY));
+    await db.execute(sql`INSERT INTO agent_runs (tenant_id, agent_key, skill, trigger, entity_type, entity_id, idempotency_key, status, claimed_at) VALUES (${A}, 'diyaa', 'followup_draft', 'deal_idle', 'deal', ${staleRun}, ${`trg-idle-stale-${stamp}`}, 'running', now() - interval '2 hours')`);
+    await db.execute(sql`INSERT INTO agent_runs (tenant_id, agent_key, skill, trigger, entity_type, entity_id, idempotency_key, status, claimed_at) VALUES (${A}, 'diyaa', 'followup_draft', 'deal_idle', 'deal', ${freshRun}, ${`trg-idle-fresh-${stamp}`}, 'running', now())`);
+    const idleNow = (await runWithSystemContext(A, () => wf.idleDeals(A, 7, new Date()))).map((d) => d.id);
+    check('idle cron: a stale running idle run no longer hides its deal; a fresh one still does', idleNow.includes(staleRun) && !idleNow.includes(freshRun), { stale: idleNow.includes(staleRun), fresh: idleNow.includes(freshRun) });
+
     await setDiyaa({ call_transcribed: true, deal_idle: false, lead_created: true, email_received: true });
     sent = [];
     await wf.diyaaIdleDailyHandler({ step });

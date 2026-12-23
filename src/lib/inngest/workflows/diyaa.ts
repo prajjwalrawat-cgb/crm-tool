@@ -3,6 +3,7 @@ import { and, eq, isNotNull, isNull, notInArray, sql } from 'drizzle-orm';
 
 import { db } from '@/db';
 import { calls, deals, organizationSettings, tenants } from '@/db/schema';
+import { staleClaimCutoff } from '@/lib/ai-teammates/core/runs';
 import { agentActive, getAgentSettings } from '@/lib/ai-teammates/core/settings';
 import { runClassifyReply, type ClassifyDeps } from '@/lib/ai-teammates/diyaa/classify';
 import { runDiyaaDraft, type DraftDeps } from '@/lib/ai-teammates/diyaa/draft';
@@ -189,7 +190,7 @@ type IdleDeal = { id: string; lastActivityAt: Date };
  * Last activity is Today's Focus's own (`loadActivity`); with none, the deal's
  * created_at (as Focus's warm_stale rule does). A deal Diyaa already handled
  * for this idle period (an idle run since that last activity that succeeded,
- * is running, or skipped for a reason that is not transient) is left out: its
+ * is running (a claim not yet stale), or skipped for a reason that is not transient) is left out: its
  * draft key is taken, so re-requesting it would only skip again and starve
  * the other idle deals of the daily 50.
  */
@@ -221,7 +222,7 @@ export async function idleDeals(tenantId: string, idleDays: number, now: Date): 
       FROM agent_runs r
       WHERE r.tenant_id = ${tenantId}::uuid AND r.agent_key = 'diyaa' AND r.trigger = 'deal_idle'
         AND r.entity_id = ANY(${uuidArrayParam(idle.map((d) => d.id))})
-        AND (r.status IN ('succeeded', 'running') OR (r.status = 'skipped' AND r.skip_reason IS DISTINCT FROM 'cost_cap'))
+        AND (r.status = 'succeeded' OR (r.status = 'running' AND r.claimed_at >= ${staleClaimCutoff()}) OR (r.status = 'skipped' AND r.skip_reason IS DISTINCT FROM 'cost_cap'))
       GROUP BY r.entity_id
     `)) as unknown as Array<{ id: string; at: Date | string }>;
     const handledAt = new Map(handled.map((h) => [h.id, new Date(h.at).getTime()]));
