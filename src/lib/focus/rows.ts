@@ -33,6 +33,12 @@ const num = (v: unknown) => (typeof v === 'number' ? v : Number(v ?? 0));
 
 export function reasonText(type: ReminderType, details: Record<string, unknown>): string {
   switch (type) {
+    case 'hot_reply': {
+      const label = details.label === 'meeting_request' ? 'asked for a meeting' : 'interested';
+      const at = typeof details.at === 'string' ? Date.parse(details.at) : NaN;
+      const days = Number.isFinite(at) ? Math.max(0, Math.floor((Date.now() - at) / 86_400_000)) : null;
+      return days === null ? `Replied: ${label}` : `Replied ${days === 0 ? 'today' : `${days}d ago`}: ${label}`;
+    }
     case 'overdue_followup':
       return `Task "${String(details.title ?? '')}" overdue by ${plural(num(details.daysOverdue), 'day')}`;
     case 'closing_soon': {

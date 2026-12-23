@@ -29,6 +29,7 @@ import type { TimelineItem } from '@/lib/timeline/queries';
 import { RelativeTime } from '@/lib/dates/relative-time';
 import { cn } from '@/lib/utils';
 
+import { isDiyaaDraftEmail } from '@/lib/ai-teammates/diyaa/email-origin';
 import { EmailRetryButton } from './email-retry-button';
 
 /**
@@ -536,7 +537,7 @@ function ItemBody({
           {failed && item.row.error ? (
             <span className="text-rose-600">· {item.row.error}</span>
           ) : null}
-          {failed ? (
+          {failed && !isDiyaaDraftEmail(item.row.metadata) ? (
             <EmailRetryButton
               emailId={item.row.id}
               retryCount={item.row.retryCount}

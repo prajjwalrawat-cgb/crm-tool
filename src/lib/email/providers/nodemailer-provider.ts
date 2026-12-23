@@ -93,11 +93,13 @@ export class NodemailerEmailProvider implements EmailProvider {
         subject: message.subject,
         text: message.text,
         html: message.html ?? undefined,
+        replyTo: message.replyTo,
         // Nodemailer surfaces this as a Message-ID header which most
         // SMTP servers will forward, helping us correlate sends back
         // to our own row in the email_messages table.
         messageId: `<${message.idempotencyKey}@crm.local>`,
         headers: {
+          ...message.headers,
           'X-Idempotency-Key': message.idempotencyKey,
         },
       });

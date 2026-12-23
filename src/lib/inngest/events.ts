@@ -1,5 +1,6 @@
 import type { EmbeddedEntityType } from '@/db/schema';
 import type { AgentTrigger, ResearchEntityType } from '@/db/schema/ai-teammates';
+import type { DraftRequest } from '@/lib/ai-teammates/diyaa/draft';
 import type { DealStage } from '@/lib/deals/schema';
 
 /**
@@ -189,6 +190,17 @@ export type WorkflowEvents = {
     entityType: ResearchEntityType;
     entityId: string;
   };
+  /** Gmail ingest (0086): a NEW inbound message was written (never a re-sync duplicate, never outbound). */
+  'crm/email.inbound_received': {
+    tenantId: string;
+    emailId: string;
+    entityType: 'deal' | 'contact';
+    entityId: string;
+    /** Ingest guessed the deal (the contact has several open deals). */
+    needsReview: boolean;
+  };
+  /** AI Teammates (0086): ask Diyaa for one draft. Debounced per entity + kind. */
+  'ai/diyaa.draft_requested': DraftRequest;
 };
 
 export type WorkflowEventName = keyof WorkflowEvents;

@@ -29,7 +29,7 @@ function deal(over: Partial<DealFacts> = {}): DealFacts {
     dealId: 'd1', ownerId: 'u1', stage: 'qualified', probability: null, stageDefaultProbability: 20,
     amountMinor: 100000, currency: 'INR', createdAt: ago(30), expectedCloseDate: null,
     lastActivityAt: ago(1), openTasks: [{ id: 't0', title: 'Future', dueDate: ymd(3) }],
-    hasUpcomingMeeting: false, latestQuote: null, ...over,
+    hasUpcomingMeeting: false, latestQuote: null, hotReply: null, ...over,
   };
 }
 const types = (d: DealFacts, s = S, today = TODAY) => evaluateDeal(d, s, today, NOW).map((r) => r.type);
@@ -39,6 +39,15 @@ const quote = (over: Partial<NonNullable<DealFacts['latestQuote']>> = {}) => ({
 });
 
 async function main() {
+  // hot_reply
+  const hot = { emailId: 'e1', at: ago(1), label: 'interested' as const };
+  const hr = evaluateDeal(deal({ hotReply: hot, openTasks: [] }), S, TODAY, NOW);
+  check('evaluateDeal with hotReply -> first entry hot_reply', hr[0]?.type === 'hot_reply' && hr.length > 1, hr.map((r) => r.type));
+  check('hot_reply details', hr[0]?.details.emailId === 'e1' && hr[0]?.details.label === 'interested' && hr[0]?.details.at === hot.at.toISOString(), hr[0]);
+  check('no hotReply -> no hot_reply', !fires(deal(), 'hot_reply'));
+  check('TYPE_ORDER[0] === hot_reply', TYPE_ORDER[0] === 'hot_reply', TYPE_ORDER);
+  check('reasonText hot_reply', reasonText('hot_reply', { label: 'meeting_request', at: ago(2).toISOString() }).includes('asked for a meeting'));
+
   // warmth
   check('warm by stage', isWarm(deal({ stage: 'proposal', probability: 10 }), S));
   check('warm by probability 40 yes', isWarm(deal({ probability: 40 }), S));

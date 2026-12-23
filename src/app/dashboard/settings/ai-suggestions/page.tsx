@@ -62,7 +62,7 @@ export default async function AiSuggestionsSettingsPage() {
           </p>
         </header>
         <SuggestionsToggle initial={settings.aiSuggestionsEnabled} claudeConfigured={suggestionsClaudeConfigured()} />
-        <MetricTable title="By field" keyLabel="Field" rows={metrics.byField} label={(k) => FIELD_LABELS[k as keyof typeof FIELD_LABELS] ?? k} />
+        <MetricTable title="By field" keyLabel="Field" rows={metrics.byField} label={(k) => FIELD_LABELS[k as keyof typeof FIELD_LABELS] ?? (k === 'email_draft' ? 'Email draft' : k)} />
         <MetricTable title="By model" keyLabel="Model" rows={metrics.byModel} label={(k) => (k === 'call-summary' ? 'Call summary (follow-ups)' : k)} />
       </div>
     );

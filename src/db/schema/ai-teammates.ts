@@ -10,7 +10,7 @@ import { tenants } from './tenants';
 export const AGENT_KEYS = ['vedaa', 'diyaa'] as const;
 export type AgentKey = (typeof AGENT_KEYS)[number];
 
-export const AGENT_SKILLS = ['research', 'enrich', 'outreach_draft', 'followup_draft', 'meeting_brief', 'deal_update'] as const;
+export const AGENT_SKILLS = ['research', 'enrich', 'outreach_draft', 'followup_draft', 'meeting_brief', 'deal_update', 'classify_reply'] as const;
 export type AgentSkill = (typeof AGENT_SKILLS)[number];
 
 export const AGENT_TRIGGERS = [

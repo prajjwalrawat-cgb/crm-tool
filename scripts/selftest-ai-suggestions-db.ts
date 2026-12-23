@@ -350,7 +350,7 @@ async function main() {
 
     // View: link, offering name resolved server-side, ICP formatting.
     const pfRow = r1Rows.find((r) => r.field === 'product_fit');
-    const pfView = pfRow ? toSuggestionView(pfRow) : null;
+    const pfView = pfRow && svc.isFieldRow(pfRow) ? toSuggestionView(pfRow) : null;
     check('view: prospect link /dashboard/prospects?p=<id>', pfView?.entityHref === `/dashboard/prospects?p=${pids.p2}`, pfView?.entityHref);
     check('view: product fit shows the offering name', !!pfView && formatSuggestionValue('product_fit', pfView.suggested, pfView.valueLabels) === 'CRM Suite', pfView?.valueLabels);
     check('view: product fit edit options are the active offerings only', JSON.stringify(pfView?.options) === JSON.stringify([{ value: pids.o1, label: 'CRM Suite' }]), pfView?.options);
@@ -396,6 +396,58 @@ async function main() {
     await runWithSystemContext(A, () => tenantTransaction((tx) => tx.update(s.prospects).set({ industry: 'Food' }).where(eq(s.prospects.id, pids.p2))));
     const st = await decideAs(rep1, 'member', (await pSug(pids.p2, 'industry')).id, 'accept');
     check('stale: field changed after suggestion -> stale on decide', !st.ok && st.stale === true && st.live === 'Food' && (await pSug(pids.p2, 'industry')).status === 'stale' && (await readP(pids.p2)).industry === 'Food', st);
+
+    // ------------------------------------------------ queue filters + bulk limits (PR 2 Task 10)
+    await runWithSystemContext(A, () =>
+      tenantTransaction((tx) =>
+        svc.persistSuggestions(tx, {
+          tenantId: A,
+          sourceType: 'email',
+          sourceId: `bulk-${stamp}`,
+          model: 'test',
+          items: [
+            { entityType: 'contact', entityId: ids.contactId, field: 'contact_designation', current: null, value: 'CTO', evidenceQuote: 'I am the CTO', confidence: 0.9 },
+            { entityType: 'contact', entityId: ids.contactId, field: 'contact_email', current: null, value: 'ravi@acme.test', evidenceQuote: 'mail me', confidence: 0.7 },
+          ],
+        }),
+      ),
+    );
+    const desig = (await sugs()).find((x) => x.field === 'contact_designation')!;
+    const cmail = (await sugs()).find((x) => x.field === 'contact_email')!;
+    const contactRows = (extra: { minConfidence?: number; types?: Array<'field_update' | 'email_draft'> } = {}) =>
+      asUser(A, rep1, async () =>
+        svc.listSuggestions({ scope: await svc.suggestionScope(A, { userId: rep1, role: 'member' }), entity: { type: 'contact', ids: [ids.contactId] }, ...extra }),
+      ) as Promise<Awaited<ReturnType<typeof svc.listSuggestions>>>;
+    const cAll = await contactRows();
+    check('queue: default types still list field rows', cAll.length === 2 && cAll.every((r) => r.suggestionType === 'field_update'), cAll.length);
+    const cHi = await contactRows({ minConfidence: 0.8, types: ['field_update'] });
+    check('queue: minConfidence 0.8 hides a 0.7 row', cHi.length === 1 && cHi[0]!.id === desig.id, cHi.map((r) => r.confidence));
+
+    const bulkApplied: string[] = [];
+    const bulkAppliers: Appliers = { ...appliers, contact_designation: async ({ suggestion }) => (bulkApplied.push(suggestion.id), { ok: true }) };
+    const bulkAs = (input: { ids: string[]; action: 'accept' | 'reject'; reasonCode?: 'other' }) =>
+      asUser(A, rep1, () => svc.bulkDecideSuggestionsCore({ tenantId: A, viewer: { userId: rep1, role: 'member' }, ...input }, bulkAppliers)) as Promise<{
+        accepted: number;
+        rejected: number;
+        failed: Array<{ id: string; message: string }>;
+      }>;
+    const tooMany = await bulkAs({ ids: [desig.id, ...Array.from({ length: 50 }, () => crypto.randomUUID())], action: 'accept' });
+    check(
+      'bulk: 51 ids refused before any work',
+      tooMany.accepted === 0 && tooMany.rejected === 0 && JSON.stringify(tooMany.failed) === JSON.stringify([{ id: '*', message: 'At most 50 at a time.' }]) && bulkApplied.length === 0,
+      tooMany,
+    );
+    const bAcc = await bulkAs({ ids: [desig.id, cmail.id, desig.id], action: 'accept' });
+    check(
+      'bulk: accept takes the 0.9 row, skips the 0.7 one',
+      bAcc.accepted === 1 && bAcc.failed.length === 1 && bAcc.failed[0]!.id === cmail.id && bAcc.failed[0]!.message === 'Not eligible for bulk approve' &&
+        bulkApplied.length === 1 && (await pSug(ids.contactId, 'contact_designation')).status === 'accepted' && (await pSug(ids.contactId, 'contact_email')).status === 'pending',
+      bAcc,
+    );
+    const bRej = await bulkAs({ ids: [cmail.id], action: 'reject' });
+    check('bulk: legacy (non-agent) reject needs no reason code', bRej.rejected === 1 && bRej.failed.length === 0 && (await pSug(ids.contactId, 'contact_email')).status === 'rejected', bRej);
+    const notMine = await bulkAs({ ids: ['not-a-uuid'], action: 'accept' });
+    check('bulk: an invalid id fails without throwing', notMine.accepted === 0 && notMine.failed.length === 1 && notMine.failed[0]!.id === 'not-a-uuid', notMine);
   } catch (err) {
     check('selftest ran without throwing', false, String(err instanceof Error ? err.stack : err));
   } finally {

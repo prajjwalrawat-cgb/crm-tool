@@ -6,6 +6,7 @@ import {
   CalendarPlus,
   Check,
   ExternalLink,
+  Flame,
   FileText,
   Hourglass,
   ListTodo,
@@ -35,6 +36,7 @@ import { FocusMenu } from './focus-menu';
 import { NextStepDialog } from './next-step-dialog';
 
 const REASON_ICON: Record<ReminderType, LucideIcon> = {
+  hot_reply: Flame,
   overdue_followup: AlarmClock,
   closing_soon: CalendarClock,
   warm_stale: Hourglass,

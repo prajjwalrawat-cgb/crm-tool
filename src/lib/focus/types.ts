@@ -39,12 +39,15 @@ export const FOCUS_DEFAULTS: FocusSettings = {
 
 /** Urgency order, most urgent first. */
 export const TYPE_ORDER: ReminderType[] = [
+  'hot_reply',
   'overdue_followup',
   'closing_soon',
   'warm_stale',
   'quote_unanswered',
   'no_next_step',
 ];
+
+export type HotReplyLabel = 'interested' | 'meeting_request';
 
 export type DealFacts = {
   dealId: string;
@@ -68,6 +71,8 @@ export type DealFacts = {
     /** inbound email/call/meeting since sentAt */
     inboundSince: boolean;
   } | null;
+  /** Unanswered interested / meeting-request reply (Diyaa classification), last 7 days. */
+  hotReply: { emailId: string; at: Date; label: HotReplyLabel } | null;
 };
 
 export type FiredReminder = {

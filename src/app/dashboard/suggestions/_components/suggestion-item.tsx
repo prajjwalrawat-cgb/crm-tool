@@ -1,6 +1,6 @@
 'use client';
 
-import { ArrowRight, Check, ExternalLink, Loader2, Mail, Pencil, Phone, Sparkles, X } from 'lucide-react';
+import { ArrowRight, Check, ExternalLink, FileText, Loader2, Mail, Pencil, Phone, Sparkles, X } from 'lucide-react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useState, useTransition } from 'react';
@@ -11,24 +11,23 @@ import { evidenceQuote, evidenceSources, formatSuggestionValue, type SuggestionV
 import { SIZE_BANDS } from '@/lib/prospects/rules';
 
 import { acceptSuggestion, editAndAcceptSuggestion, rejectSuggestion } from '../actions';
+import { EvidenceDrawer } from './evidence-drawer';
+import { RejectDialog } from './reject-dialog';
 
 const STAGES = ['lead', 'qualified', 'proposal', 'negotiation', 'hold', 'won', 'lost'];
 
-type Stale = { atSuggestion: SuggestionValue; live: SuggestionValue; suggested: SuggestionValue };
+type Stale = {
+  atSuggestion: SuggestionValue;
+  live: SuggestionValue;
+  suggested: SuggestionValue;
+};
 
 /** One AI suggestion with Accept / Edit / Reject. Used on the deal card and the review queue. */
-export function SuggestionItem({
-  s,
-  showEntity = false,
-  selectable,
-}: {
-  s: SuggestionView;
-  showEntity?: boolean;
-  selectable?: { checked: boolean; onChange: (v: boolean) => void };
-}) {
+export function SuggestionItem({ s, showEntity = false, selectable }: { s: SuggestionView; showEntity?: boolean; selectable?: { checked: boolean; onChange: (v: boolean) => void } }) {
   const router = useRouter();
   const [pending, start] = useTransition();
   const [editing, setEditing] = useState(false);
+  const [dialog, setDialog] = useState<null | 'reject' | 'evidence'>(null);
   const [stale, setStale] = useState<Stale | null>(null);
   const [done, setDone] = useState<null | 'accepted' | 'rejected'>(null);
   const [draft, setDraft] = useState<string>(() => (typeof s.suggested === 'object' && s.suggested ? (s.suggested as FollowUpValue).title : String(s.suggested ?? '')));
@@ -44,7 +43,11 @@ export function SuggestionItem({
         return;
       }
       if ('stale' in r && r.stale) {
-        setStale({ atSuggestion: r.atSuggestion, live: r.live, suggested: r.suggested });
+        setStale({
+          atSuggestion: r.atSuggestion,
+          live: r.live,
+          suggested: r.suggested,
+        });
         toast.warning(r.message);
         router.refresh();
         return;
@@ -54,8 +57,7 @@ export function SuggestionItem({
 
   const editValue = () => (s.field === 'follow_up_task' ? { title: draft, due_date: draftDate } : s.field === 'amount' ? Number(draft) : draft);
   // Product fit picks from the active offerings; with none there is nothing to edit to.
-  const choices: Array<{ value: string; label: string }> | null =
-    s.field === 'size_band' ? SIZE_BANDS.map((b) => ({ value: b, label: b })) : s.field === 'product_fit' ? (s.options ?? []) : null;
+  const choices: Array<{ value: string; label: string }> | null = s.field === 'size_band' ? SIZE_BANDS.map((b) => ({ value: b, label: b })) : s.field === 'product_fit' ? (s.options ?? []) : null;
   const canEdit = !(s.field === 'product_fit' && (choices?.length ?? 0) === 0);
   const pct = Math.round(s.confidence * 100);
   const webSources = s.agent ? evidenceSources(s.evidence) : [];
@@ -73,9 +75,7 @@ export function SuggestionItem({
   return (
     <li className="rounded-md border border-slate-200 bg-white px-3 py-2 text-[12px] dark:border-[#1F1F1F] dark:bg-[#0A0A0A]">
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-        {selectable ? (
-          <input type="checkbox" aria-label={`Select ${s.fieldLabel}`} checked={selectable.checked} onChange={(e) => selectable.onChange(e.target.checked)} />
-        ) : null}
+        {selectable ? <input type="checkbox" aria-label={`Select ${s.fieldLabel}`} checked={selectable.checked} onChange={(e) => selectable.onChange(e.target.checked)} /> : null}
         <Sparkles className="h-3.5 w-3.5 text-indigo-500" aria-hidden />
         <span className="font-semibold text-slate-800 dark:text-[#E4E4E7]">{s.fieldLabel}</span>
         {s.agent ? (
@@ -116,9 +116,7 @@ export function SuggestionItem({
           </p>
         </div>
       ) : (
-        <blockquote className="mt-1.5 border-l-2 border-indigo-200 pl-2 italic text-slate-600 dark:border-indigo-500/40 dark:text-[#A1A1AA]">
-          “{s.quote}”
-        </blockquote>
+        <blockquote className="mt-1.5 border-l-2 border-indigo-200 pl-2 italic text-slate-600 dark:border-indigo-500/40 dark:text-[#A1A1AA]">“{s.quote}”</blockquote>
       )}
       <p className="mt-1 flex items-center gap-1 text-[11px] text-slate-400">
         <SourceIcon className="h-3 w-3" aria-hidden />
@@ -151,7 +149,12 @@ export function SuggestionItem({
               ))}
             </select>
           ) : choices ? (
-            <select className="rounded border border-slate-300 px-1.5 py-1 dark:border-[#262626] dark:bg-black" value={draft} onChange={(e) => setDraft(e.target.value)} aria-label={`New ${s.fieldLabel}`}>
+            <select
+              className="rounded border border-slate-300 px-1.5 py-1 dark:border-[#262626] dark:bg-black"
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              aria-label={`New ${s.fieldLabel}`}
+            >
               {choices.some((c) => c.value === draft) ? null : <option value={draft}>{formatSuggestionValue(s.field, draft, s.valueLabels)}</option>}
               {choices.map((c) => (
                 <option key={c.value} value={c.value}>
@@ -171,7 +174,13 @@ export function SuggestionItem({
             />
           )}
           {s.field === 'follow_up_task' ? (
-            <input type="date" className="rounded border border-slate-300 px-1.5 py-1 dark:border-[#262626] dark:bg-black" value={draftDate} onChange={(e) => setDraftDate(e.target.value)} aria-label="Due date" />
+            <input
+              type="date"
+              className="rounded border border-slate-300 px-1.5 py-1 dark:border-[#262626] dark:bg-black"
+              value={draftDate}
+              onChange={(e) => setDraftDate(e.target.value)}
+              aria-label="Due date"
+            />
           ) : null}
           <button
             type="button"
@@ -210,13 +219,34 @@ export function SuggestionItem({
           <button
             type="button"
             disabled={pending}
-            onClick={() => act(() => rejectSuggestion(s.id), 'Suggestion rejected')}
+            onClick={() => setDialog('reject')}
             className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 dark:border-[#262626] dark:text-[#E4E4E7]"
           >
             <X className="h-3 w-3" aria-hidden /> Reject
           </button>
+          {s.agent ? (
+            <button
+              type="button"
+              onClick={() => setDialog('evidence')}
+              className="ml-auto inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 font-medium text-slate-700 hover:bg-slate-50 dark:border-[#262626] dark:text-[#E4E4E7]"
+            >
+              <FileText className="h-3 w-3" aria-hidden /> Evidence
+            </button>
+          ) : null}
         </div>
       ) : null}
+
+      <RejectDialog
+        open={dialog === 'reject'}
+        onClose={() => setDialog(null)}
+        pending={pending}
+        required={!!s.agent}
+        onConfirm={(reasonCode, note) => {
+          setDialog(null);
+          act(() => rejectSuggestion(s.id, note, reasonCode), 'Suggestion rejected');
+        }}
+      />
+      {s.agent ? <EvidenceDrawer open={dialog === 'evidence'} onClose={() => setDialog(null)} evidence={s.evidence} citations={s.citations} /> : null}
     </li>
   );
 }

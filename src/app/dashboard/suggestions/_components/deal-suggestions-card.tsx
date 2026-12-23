@@ -3,7 +3,7 @@ import 'server-only';
 import { Sparkles } from 'lucide-react';
 import Link from 'next/link';
 
-import { listSuggestions, suggestionScope } from '@/lib/ai/suggestions/service';
+import { isFieldRow, listSuggestions, suggestionScope } from '@/lib/ai/suggestions/service';
 import { LOW_CONFIDENCE, toSuggestionView } from '@/lib/ai/suggestions/view';
 import { runWithTenantContext } from '@/lib/db-context';
 import { requireMembership } from '@/lib/membership';
@@ -30,13 +30,13 @@ export async function DealSuggestionsCard({
   const rows = await runWithTenantContext({ tenantId, userId }, async () => {
     const scope = await suggestionScope(tenantId, { userId, role: membership.role });
     const [forDeal, forContact] = await Promise.all([
-      listSuggestions({ scope, entity: { type: 'deal', ids: [dealId] }, limit: 50 }),
-      contactId ? listSuggestions({ scope, entity: { type: 'contact', ids: [contactId] }, limit: 50 }) : Promise.resolve([]),
+      listSuggestions({ scope, entity: { type: 'deal', ids: [dealId] }, limit: 50, types: ['field_update'] }),
+      contactId ? listSuggestions({ scope, entity: { type: 'contact', ids: [contactId] }, limit: 50, types: ['field_update'] }) : Promise.resolve([]),
     ]);
     return [...forDeal, ...forContact];
   });
   if (rows.length === 0) return null;
-  const views = rows.map(toSuggestionView);
+  const views = rows.filter(isFieldRow).map((r) => toSuggestionView(r));
   const strong = views.filter((v) => v.confidence >= LOW_CONFIDENCE);
   const weak = views.filter((v) => v.confidence < LOW_CONFIDENCE);
   return (

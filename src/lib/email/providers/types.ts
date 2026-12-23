@@ -22,6 +22,10 @@ export type EmailMessageToSend = {
   subject: string;
   text: string;
   html: string | null;
+  /** Optional Reply-To address. */
+  replyTo?: string;
+  /** Extra headers (e.g. List-Unsubscribe). */
+  headers?: Record<string, string>;
   /**
    * Idempotency key the caller has already persisted on the
    * email_messages row. Providers may surface this to their own

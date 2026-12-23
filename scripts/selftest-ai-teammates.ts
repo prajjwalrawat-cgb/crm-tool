@@ -598,7 +598,8 @@ async function sectionView() {
       JSON.stringify(rest) ===
         JSON.stringify({
           id: 's1', field: 'industry', fieldLabel: 'Industry', entityType: 'prospect', entityId: 'e1', entityName: 'Acme',
-          entityHref: '/dashboard/prospects?p=e1', current: null, suggested: 'Textiles', quote: 'we weave cloth', confidence: 0.8,
+          entityHref: '/dashboard/prospects?p=e1', current: null, suggested: 'Textiles', quote: 'we weave cloth',
+          citations: { fallbackHref: '/dashboard/prospects?p=e1', threads: {} }, confidence: 0.8,
           sourceType: 'enrichment', sourceHref: null, createdAt: '2026-12-01T00:00:00.000Z', model: 'm', valueLabels: null, options: null,
         }),
     rest,
@@ -653,7 +654,7 @@ async function main() {
   const h = c.MODEL_PRICES['claude-haiku-5-5'];
   check('prices haiku', h?.in === 0.1 && h?.out === 0.5 && h?.cacheRead === 0.01, h);
   check('constants', c.VEDAA_ACTOR === 'agent:vedaa' && c.DIYAA_ACTOR === 'agent:diyaa' && c.WEB_SEARCH_USD_PER_USE === 0.01);
-  check('skills/triggers', c.SKILLS.length === 6 && c.TRIGGERS.length === 10);
+  check('skills/triggers', c.SKILLS.length === 7 && c.TRIGGERS.length === 10);
   check('display', c.AGENT_KEYS.every((k) => c.AGENT_DISPLAY[k].avatar === `/agents/${k}.svg`));
   delete process.env.AGENT_MODEL_REASONING;
   delete process.env.AGENT_MODEL_FAST;

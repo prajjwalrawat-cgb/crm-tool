@@ -448,7 +448,7 @@ async function sectionSuggestions(ctx: Ctx) {
   // ---- autofill hardening
   const sRej = await mk(await mkProspect(`SG rej ${stamp}`, null), 'Paper', 0.95);
   const rejRow = await row(sRej!);
-  await runWithSystemContext(A, () => svc.decideSuggestion({ tenantId: A, viewer, id: sRej!, action: 'reject' }, defaultAppliers));
+  await runWithSystemContext(A, () => svc.decideSuggestion({ tenantId: A, viewer, id: sRej!, action: 'reject', reasonCode: 'wrong_fact' }, defaultAppliers));
   check('suggestions: autofill refuses a rejected suggestion', (await autofillIfEmpty({ tenantId: A, suggestionId: sRej! })) === 'not_eligible' && (await row(sRej!)).status === 'rejected' && (await industryOf(rejRow.entityId)) == null);
 
   check('suggestions: autofill refuses another tenant', (await autofillIfEmpty({ tenantId: ctx.B, suggestionId: sOk! })) === 'not_eligible');
@@ -522,20 +522,23 @@ async function sectionQueue(ctx: Ctx) {
     tx.insert(s.aiSuggestions).values([
       { ...base, field: 'industry', suggestedValue: 'Steel', evidenceQuote: 'q', sourceId: `q-legacy-${stamp}` },
       { ...base, field: 'size_band', suggestedValue: '11-50', evidenceQuote: 'q', sourceId: `q-vedaa-${stamp}`, agentKey: 'vedaa', evidence: [{ source_url: 'https://acme.test' }] },
-      // A draft row: no field, no suggested value. Must never reach the field-based queue or the badge.
+      // A draft row: no field, no suggested value. Listed only as an email_draft row; field-only callers pass types: ['field_update'].
       { ...base, field: null, suggestedValue: null, evidenceQuote: null, sourceId: `q-draft-${stamp}`, agentKey: 'diyaa', suggestionType: 'email_draft', payload: { subject: 'hi' } },
     ]),
   );
   const scope = { tenantId: A, userIds: null };
-  const list = (agentKey?: 'vedaa' | 'none') => runWithSystemContext(A, () => svc.listSuggestions({ scope, entity: { type: 'prospect', ids: [pid] }, agentKey }));
+  const list = (agentKey?: 'vedaa' | 'none') =>
+    runWithSystemContext(A, () => svc.listSuggestions({ scope, entity: { type: 'prospect', ids: [pid] }, agentKey, types: ['field_update'] }));
   const all = await list();
-  check('queue: list returns only field_update rows', all.length === 2 && all.every((r) => r.suggestionType === 'field_update' && r.field !== null), all.map((r) => r.suggestionType));
+  check('queue: field_update filter returns only field rows', all.length === 2 && all.every((r) => r.suggestionType === 'field_update' && r.field !== null), all.map((r) => r.suggestionType));
+  const both = await runWithSystemContext(A, () => svc.listSuggestions({ scope, entity: { type: 'prospect', ids: [pid] } }));
+  check('queue: default lists the draft too, typed as email_draft', both.length === 3 && both.filter((r) => r.suggestionType === 'email_draft' && r.field === null).length === 1, both.map((r) => r.suggestionType));
   const ved = await list('vedaa');
   check('queue: agent filter vedaa', ved.length === 1 && ved[0]!.agentKey === 'vedaa' && Array.isArray(ved[0]!.evidence) && ved[0]!.evidence.length === 1);
   const none = await list('none');
   check('queue: agent filter none', none.length === 1 && none[0]!.agentKey === null);
   const badge = await runWithSystemContext(A, () => svc.countMyPending(A, owner));
-  check('queue: pending badge ignores non-field rows', badge === 2, badge);
+  check('queue: pending badge counts field rows and drafts', badge === 3, badge);
 
   // ---- I2: company suggestions are scoped by the company owner (same reports_to rules as every other entity).
   const rep1 = `rep_c1_${stamp}`;
@@ -1136,6 +1139,51 @@ async function sectionSettingsActions(ctx: Ctx) {
   check('settings-actions: another tenant cannot edit the offering', other.ok === false && after2?.banned_claims.join() === 'ISO 27001', { other, after2 });
 }
 
+async function sectionDiyaaSettings(ctx: Ctx) {
+  const { A } = ctx;
+  const { runWithSystemContext } = await import('../src/lib/db-context');
+  const act = await import('../src/lib/ai-teammates/settings-actions');
+  const st = await import('../src/lib/ai-teammates/core/settings');
+  const ADMIN = { tenantId: A, userId: 'admin-1', role: 'admin' as const };
+  const REP = { tenantId: A, userId: 'rep-1', role: 'member' as const };
+  const inA = <T,>(fn: () => Promise<T>) => runWithSystemContext(A, fn);
+
+  const r = await inA(() =>
+    act.saveAiTeammatesSettingsCore(
+      ADMIN,
+      {
+        enabled: true,
+        settings: {
+          skills: { followup_draft: { enabled: true, autonomy: 'approve_then_send' }, outreach_draft: { enabled: true } },
+          triggers: { call_transcribed: true, email_received: true, deal_idle: true },
+          idleDays: 21,
+          firstTouchEnabled: true,
+        },
+      },
+      'diyaa',
+    ),
+  );
+  const d = await inA(() => st.getAgentSettings(A, 'diyaa'));
+  const v = await inA(() => st.getAgentSettings(A, 'vedaa'));
+  check(
+    'saving diyaa settings persists idleDays and skills',
+    r.ok === true && d.enabled && d.settings.idleDays === 21 && d.settings.firstTouchEnabled && d.settings.skills.followup_draft.enabled && d.settings.skills.followup_draft.autonomy === 'approve_then_send' && d.settings.skills.outreach_draft.enabled && d.settings.triggers.deal_idle === true && v.settings.idleDays !== 21,
+    { r, d: d.settings, v: v.settings.idleDays },
+  );
+
+  const cr = await inA(() => act.saveAiTeammatesSettingsCore(ADMIN, { settings: { skills: { classify_reply: { enabled: true } } } }, 'diyaa'));
+  const d2 = await inA(() => st.getAgentSettings(A, 'diyaa'));
+  check('classify_reply in skills patch -> invalid', cr.ok === false && cr.reason === 'invalid' && d2.settings.skills.classify_reply.enabled === false, { cr });
+
+  const rep = await inA(() => act.saveAiTeammatesSettingsCore(REP, { settings: { idleDays: 3 } }, 'diyaa'));
+  const d3 = await inA(() => st.getAgentSettings(A, 'diyaa'));
+  check('non-admin save -> forbidden', rep.ok === false && rep.reason === 'forbidden' && d3.settings.idleDays === 21, { rep });
+
+  const badDays = await inA(() => act.saveAiTeammatesSettingsCore(ADMIN, { settings: { idleDays: 61 } }, 'diyaa'));
+  const badAgent = await inA(() => act.saveAiTeammatesSettingsCore(ADMIN, { enabled: true }, 'mallory' as never));
+  check('diyaa: idleDays range and unknown agent rejected', badDays.ok === false && badAgent.ok === false && badAgent.reason === 'invalid', { badDays, badAgent });
+}
+
 async function main() {
   const { db, client } = await import('../src/db/index');
   const s = await import('../src/db/schema');
@@ -1163,6 +1211,7 @@ async function main() {
     await sectionInngest(ctx);
     await sectionPanel(ctx);
     await sectionSettingsActions(ctx);
+    await sectionDiyaaSettings(ctx);
   } catch (err) {
     check('selftest crashed', false, String(err));
   } finally {

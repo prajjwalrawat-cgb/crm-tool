@@ -6,6 +6,7 @@ import { emailMessages, type EmailMessage } from '@/db/schema';
 import { tenantTransaction } from '@/lib/db-context';
 import { incr, observe } from '@/lib/observability';
 
+import { readOutboundMeta } from './from';
 import { getEmailProvider, getSenderIdentity } from './providers/factory';
 
 /**
@@ -55,7 +56,15 @@ export async function deliverEmail(
       .set({
         status: 'sending',
         provider: provider.name,
-        sender,
+        // A per-message From (metadata.outbound.from) wins over the
+        // deployment default; only a clean single-line string qualifies.
+        sender: sql`CASE
+          WHEN jsonb_typeof(${emailMessages.metadata}->'outbound'->'from') = 'string'
+            AND btrim(${emailMessages.metadata}->'outbound'->>'from') <> ''
+            AND (${emailMessages.metadata}->'outbound'->>'from') !~ '[[:cntrl:]]'
+          THEN btrim(${emailMessages.metadata}->'outbound'->>'from')
+          ELSE ${sender}
+        END`,
       })
       .where(
         and(
@@ -108,8 +117,11 @@ export async function deliverEmail(
     };
   }
 
+  const outbound = readOutboundMeta(row.metadata);
   const result = await provider.send({
-    from: sender,
+    from: row.sender,
+    replyTo: outbound.replyTo,
+    headers: outbound.headers,
     to: row.toRecipients,
     cc: row.ccRecipients,
     bcc: row.bccRecipients,

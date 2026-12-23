@@ -21,6 +21,8 @@ export class ConsoleEmailProvider implements EmailProvider {
     logger.info('email.console.send', {
       from: message.from,
       to: message.to,
+      replyTo: message.replyTo,
+      headers: message.headers,
       subject: message.subject,
       idempotencyKey: message.idempotencyKey,
     });

@@ -101,6 +101,11 @@ export const ACTIVITY_ACTIONS = [
   /** AI Teammates (0085): an agent finished a research run / auto-filled fields. */
   'agent_researched',
   'agent_autofilled',
+  /** Diyaa (0086): draft written, approved draft sent, address unsubscribed, hot reply surfaced. */
+  'agent_drafted',
+  'agent_email_sent',
+  'agent_unsubscribed',
+  'agent_hot_reply',
 ] as const;
 export type ActivityAction = (typeof ACTIVITY_ACTIONS)[number];
 

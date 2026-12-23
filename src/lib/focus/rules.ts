@@ -91,5 +91,13 @@ export function evaluateDeal(
     out.push({ type: 'no_next_step', details: {} });
   }
 
+  // hot_reply: most urgent, always first
+  if (d.hotReply) {
+    out.unshift({
+      type: 'hot_reply',
+      details: { emailId: d.hotReply.emailId, label: d.hotReply.label, at: d.hotReply.at.toISOString() },
+    });
+  }
+
   return out;
 }

@@ -68,3 +68,4 @@ export * from './prospects';
 export * from './field';
 export * from './focus';
 export * from './ai-teammates';
+export * from './diyaa';

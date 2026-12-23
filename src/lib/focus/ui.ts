@@ -17,6 +17,7 @@ export const SNOOZE_OPTIONS = (Object.keys(SNOOZE_DAYS) as SnoozeUntil[]).map((u
 
 /** Short per-type label (Sales-home card counts, team summaries). */
 export const REASON_TYPE_LABELS: Record<ReminderType, string> = {
+  hot_reply: 'Hot reply',
   overdue_followup: 'Overdue follow-up',
   closing_soon: 'Closing soon',
   warm_stale: 'Gone quiet',

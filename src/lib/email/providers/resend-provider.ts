@@ -33,6 +33,8 @@ export class ResendEmailProvider implements EmailProvider {
       subject: message.subject,
       text: message.text,
       html: message.html ?? undefined,
+      reply_to: message.replyTo,
+      headers: message.headers,
     };
 
     let response: Response;

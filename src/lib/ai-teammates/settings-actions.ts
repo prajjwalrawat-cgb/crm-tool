@@ -7,7 +7,7 @@ import type { MembershipRole } from '@/db/schema';
 import { offerings } from '@/db/schema';
 import { tenantTransaction } from '@/lib/db-context';
 
-import { SKILLS, TRIGGERS } from './core/constants';
+import { SKILLS, TRIGGERS, type AgentKey } from './core/constants';
 import { AUTONOMY_LEVELS, agentsFullAutoEnabled, updateAgentSettings, type AgentSettingsPatch } from './core/settings';
 
 /**
@@ -24,7 +24,10 @@ export function isWorkspaceAdmin(role: MembershipRole): boolean {
   return role === 'owner' || role === 'admin';
 }
 
-const FORBIDDEN: SettingsResult = { ok: false, reason: 'forbidden', message: 'Only owners and admins can change this.' };
+export const FORBIDDEN_RESULT: SettingsResult = { ok: false, reason: 'forbidden', message: 'Only owners and admins can change this.' };
+
+/** classify_reply is internal (gated by followup_draft + email_received): never settable from the page. */
+const SETTABLE_SKILLS = SKILLS.filter((k) => k !== 'classify_reply');
 
 const skillPatch = z.object({ enabled: z.boolean().optional(), autonomy: z.enum(AUTONOMY_LEVELS).optional() }).strict();
 
@@ -38,7 +41,7 @@ export const AiTeammatesPatchSchema = z
     enabled: z.boolean().optional(),
     settings: z
       .object({
-        skills: z.object(Object.fromEntries(SKILLS.map((k) => [k, skillPatch.optional()]))).strict().optional(),
+        skills: z.object(Object.fromEntries(SETTABLE_SKILLS.map((k) => [k, skillPatch.optional()]))).strict().optional(),
         triggers: z.object(Object.fromEntries(TRIGGERS.map((k) => [k, z.boolean().optional()]))).strict().optional(),
         idleDays: z.number().int().min(1).max(60).optional(),
         autofillEmptyFields: z.boolean().optional(),
@@ -50,17 +53,23 @@ export const AiTeammatesPatchSchema = z
   })
   .strict();
 
-/** Only Vedaa is saved from this page; Diyaa is display-only. */
-export async function saveAiTeammatesSettingsCore(user: SettingsUser, input: unknown): Promise<SettingsResult> {
-  if (!isWorkspaceAdmin(user.role)) return FORBIDDEN;
+const SETTINGS_AGENTS: readonly AgentKey[] = ['vedaa', 'diyaa'];
+
+/** Saves one teammate's settings. The workspace cost cap lives on Vedaa's row, so Diyaa's patch may not carry it. */
+export async function saveAiTeammatesSettingsCore(user: SettingsUser, input: unknown, agent: AgentKey = 'vedaa'): Promise<SettingsResult> {
+  if (!isWorkspaceAdmin(user.role)) return FORBIDDEN_RESULT;
+  if (!SETTINGS_AGENTS.includes(agent)) return { ok: false, reason: 'invalid', message: 'Unknown teammate.' };
   const parsed = AiTeammatesPatchSchema.safeParse(input);
   if (!parsed.success) return { ok: false, reason: 'invalid', message: parsed.error.issues[0]?.message ?? 'Invalid settings.' };
   const patch = parsed.data as AgentSettingsPatch;
+  if (agent !== 'vedaa' && patch.settings?.dailyCostCapUsd !== undefined) {
+    return { ok: false, reason: 'invalid', message: 'The daily cost cap is saved with Vedaa.' };
+  }
   // updateAgentSettings also refuses this; checked here so the page gets a clean message.
   if (!agentsFullAutoEnabled() && Object.values(patch.settings?.skills ?? {}).some((s) => s?.autonomy === 'full_auto')) {
     return { ok: false, reason: 'invalid', message: 'Full auto is not enabled for this deployment.' };
   }
-  await updateAgentSettings(user.tenantId, 'vedaa', patch, user.userId);
+  await updateAgentSettings(user.tenantId, agent, patch, user.userId);
   return { ok: true };
 }
 
@@ -94,7 +103,7 @@ export const OfferingLibrarySchema = z.object({
 export type OfferingLibraryInput = z.infer<typeof OfferingLibrarySchema>;
 
 export async function saveOfferingLibraryCore(user: SettingsUser, id: string, input: unknown): Promise<SettingsResult> {
-  if (!isWorkspaceAdmin(user.role)) return FORBIDDEN;
+  if (!isWorkspaceAdmin(user.role)) return FORBIDDEN_RESULT;
   if (!z.uuid().safeParse(id).success) return { ok: false, reason: 'not_found', message: 'Offering not found.' };
   const parsed = OfferingLibrarySchema.safeParse(input);
   if (!parsed.success) return { ok: false, reason: 'invalid', message: parsed.error.issues[0]?.message ?? 'Invalid offer library.' };

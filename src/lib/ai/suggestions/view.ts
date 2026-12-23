@@ -1,4 +1,6 @@
 import type { AgentKey } from '@/db/schema/ai-teammates';
+import type { ReviewReasonCode } from '@/db/schema/ai-suggestions';
+import type { ReplyLabel } from '@/db/schema/diyaa';
 import type { FollowUpValue, SuggestionEntityType, SuggestionField, SuggestionSourceType, SuggestionValue } from '@/db/schema/ai-suggestions';
 
 // Type-only: erased at build, so this client-safe module does not pull in the server-only writer.
@@ -47,6 +49,8 @@ export type SuggestionView = {
   agent: { key: AgentKey; name: string; avatar: string } | null;
   /** Structured evidence; Vedaa rows carry `source_url`. */
   evidence: Evidence[];
+  /** Where citations link to; see evidenceCitations. */
+  citations: CitationCtx;
   confidence: number;
   sourceType: SuggestionSourceType;
   sourceHref: string | null;
@@ -95,26 +99,31 @@ export function evidenceQuote(evidence: Evidence[]): string | null {
   return null;
 }
 
-export function toSuggestionView(r: {
-  id: string;
-  field: SuggestionField;
-  entityType: SuggestionEntityType;
-  entityId: string;
-  entityName: string | null;
-  dealId: string | null;
-  currentValueAtSuggestion: SuggestionValue;
-  suggestedValue: SuggestionValue;
-  evidenceQuote: string;
-  agentKey?: string | null;
-  evidence?: unknown[] | null;
-  confidence: number;
-  sourceType: SuggestionSourceType;
-  sourceId: string;
-  createdAt: Date;
-  model: string;
-  valueLabels?: Record<string, string> | null;
-  options?: Array<{ value: string; label: string }> | null;
-}): SuggestionView {
+/** Field rows only: narrow a SuggestionRow with isFieldRow first (drafts have no field). */
+export function toSuggestionView(
+  r: {
+    id: string;
+    suggestionType?: 'field_update';
+    field: SuggestionField;
+    entityType: SuggestionEntityType;
+    entityId: string;
+    entityName: string | null;
+    dealId: string | null;
+    currentValueAtSuggestion: SuggestionValue;
+    suggestedValue: SuggestionValue;
+    evidenceQuote: string;
+    agentKey?: string | null;
+    evidence?: unknown[] | null;
+    confidence: number;
+    sourceType: SuggestionSourceType;
+    sourceId: string;
+    createdAt: Date;
+    model: string;
+    valueLabels?: Record<string, string> | null;
+    options?: Array<{ value: string; label: string }> | null;
+  },
+  threads?: Record<string, string>,
+): SuggestionView {
   const entityHref =
     r.entityType === 'contact'
       ? `/dashboard/contacts/${r.entityId}`
@@ -139,6 +148,7 @@ export function toSuggestionView(r: {
     quote: r.evidenceQuote,
     agent: toAgent(r.agentKey),
     evidence: toEvidence(r.evidence),
+    citations: { fallbackHref: r.dealId ? `/dashboard/deals/${r.dealId}` : entityHref, threads: threads ?? {} },
     confidence: r.confidence,
     sourceType: r.sourceType,
     sourceHref,
@@ -170,4 +180,163 @@ export function formatSuggestionValue(field: SuggestionField, v: SuggestionValue
   if (field === 'amount' && typeof v === 'number') return v.toLocaleString('en-IN');
   if (field === 'stage' && typeof v === 'string') return STAGE_LABEL[v] ?? v;
   return String(v);
+}
+
+/** Reject reasons, in the order the dialog lists them. Typed against ReviewReasonCode so a new code must be labelled here. */
+const REASON_LABELS: Record<ReviewReasonCode, string> = {
+  wrong_fact: 'Wrong fact',
+  wrong_tone: 'Wrong tone',
+  not_relevant: 'Not relevant',
+  duplicate: 'Duplicate',
+  other: 'Other',
+};
+export const REASON_OPTIONS = (Object.entries(REASON_LABELS) as Array<[ReviewReasonCode, string]>).map(([code, label]) => ({ code, label }));
+
+export const REPLY_LABEL_TEXT: Record<ReplyLabel, string> = {
+  interested: 'Interested',
+  meeting_request: 'Meeting request',
+  not_now: 'Not now',
+  wrong_person: 'Wrong person',
+  objection: 'Objection',
+  unsubscribe: 'Unsubscribe',
+  ooo: 'Out of office',
+  other: 'Other',
+};
+
+export type Citation = { label: string; href: string; external: boolean };
+
+/** Cited email ids in evidence (`email:<id>`), for the server to resolve to threads. */
+export function citedEmailIds(evidence: unknown[] | null | undefined): string[] {
+  const ids = new Set<string>();
+  for (const e of toEvidence(evidence)) if (typeof e.event_id === 'string' && e.event_id.startsWith('email:')) ids.add(e.event_id.slice(6));
+  return [...ids];
+}
+
+/**
+ * Links for evidence. `email:<id>` / `call:<id>` / `deal:<id>` event ids go to
+ * the app; URLs open externally (http(s) only). Anything unrecognised is skipped.
+ */
+export type CitationCtx = {
+  /** The page to fall back to when a cited item has no page of its own (the deal, else the record). */
+  fallbackHref: string | null;
+  /** email_messages.id -> thread id, resolved on the server. */
+  threads: Record<string, string>;
+};
+
+export function evidenceCitations(evidence: Evidence[], ctx: CitationCtx): Citation[] {
+  const out: Citation[] = [];
+  const add = (c: Citation) => {
+    if (!out.some((o) => o.href === c.href)) out.push(c);
+  };
+  for (const e of evidence) {
+    if (typeof e.event_id !== 'string') continue;
+    const [kind, ...rest] = e.event_id.split(':');
+    const ref = rest.join(':');
+    if (!ref) continue;
+    if (kind === 'email') {
+      const thread = Object.hasOwn(ctx.threads, ref) ? ctx.threads[ref] : null;
+      const href = thread ? `/dashboard/communications/${thread}` : ctx.fallbackHref;
+      if (href) add({ label: 'Email', href, external: false });
+    } else if (kind === 'call') {
+      if (ctx.fallbackHref) add({ label: 'Call', href: ctx.fallbackHref, external: false });
+    } else if (kind === 'deal') {
+      add({ label: 'Deal timeline', href: `/dashboard/deals/${encodeURIComponent(ref)}`, external: false });
+    }
+  }
+  for (const w of evidenceSources(evidence)) add({ label: w.host, href: w.href, external: true });
+  return out;
+}
+
+/** Client-safe view of a Diyaa email draft. The payload is cast, not validated, so every field is read defensively. */
+export type DraftView = {
+  id: string;
+  agent: NonNullable<SuggestionView['agent']>;
+  kind: string;
+  entityName: string | null;
+  entityHref: string | null;
+  citations: CitationCtx;
+  toEmail: string;
+  toName: string | null;
+  subject: string;
+  body: string;
+  nextStepText: string;
+  nextStepDate: string;
+  reasoning: string;
+  classification: { label: ReplyLabel; confidence: number } | null;
+  evidence: Evidence[];
+  confidence: number;
+  createdAt: string;
+  /** True when the viewer owns the record: only then may the draft be sent. */
+  isOwner: boolean;
+  /** Autonomy of the draft's skill (first_touch: outreach_draft, else followup_draft). */
+  autonomy: 'draft_only' | 'approve_then_send' | 'full_auto';
+};
+
+const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+
+export function toDraftView(
+  r: {
+    id: string;
+    entityType: SuggestionEntityType;
+    entityId: string;
+    entityName: string | null;
+    dealId: string | null;
+    ownerId: string | null;
+    agentKey: string | null;
+    payload: unknown;
+    editedPayload: unknown;
+    evidence: unknown[] | null;
+    confidence: number;
+    createdAt: Date;
+  },
+  ctx: { viewerId: string; autonomy: DraftView['autonomy']; threads: Record<string, string> },
+): DraftView {
+  const obj = (v: unknown): Record<string, unknown> => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
+  const p = obj(r.payload);
+  const e = obj(r.editedPayload);
+  // edited_payload wins, field by field.
+  const pick = <T>(k: string, read: (v: unknown) => T): T => (k in e && e[k] != null ? read(e[k]) : read(p[k]));
+  const to = obj(p.to);
+  const next = obj(pick('next_step', obj));
+  const cls = obj(p.classification);
+  const agent = toAgent(r.agentKey) ?? {
+    key: 'diyaa' as const,
+    name: AGENT_DISPLAY.diyaa.name,
+    avatar: AGENT_DISPLAY.diyaa.avatar,
+  };
+  const entityHref =
+    r.entityType === 'contact'
+      ? `/dashboard/contacts/${r.entityId}`
+      : r.entityType === 'prospect'
+        ? `/dashboard/prospects?p=${r.entityId}`
+        : r.entityType === 'company'
+          ? `/dashboard/companies/${r.entityId}`
+          : `/dashboard/deals/${r.entityId}`;
+  return {
+    id: r.id,
+    agent,
+    kind: str(p.kind),
+    entityName: r.entityName,
+    entityHref,
+    citations: { fallbackHref: r.dealId ? `/dashboard/deals/${r.dealId}` : entityHref, threads: ctx.threads },
+    toEmail: str(to.email),
+    toName: str(to.name) || null,
+    subject: pick('subject', str),
+    body: pick('body', str),
+    nextStepText: str(next.text),
+    nextStepDate: str(next.date),
+    reasoning: str(p.reasoning),
+    classification:
+      typeof cls.label === 'string' && cls.label in REPLY_LABEL_TEXT
+        ? {
+            label: cls.label as ReplyLabel,
+            confidence: typeof cls.confidence === 'number' ? cls.confidence : 0,
+          }
+        : null,
+    evidence: toEvidence(r.evidence),
+    confidence: Number.isFinite(r.confidence) ? r.confidence : 0,
+    createdAt: r.createdAt.toISOString(),
+    isOwner: r.ownerId != null && r.ownerId === ctx.viewerId,
+    autonomy: ctx.autonomy,
+  };
 }
