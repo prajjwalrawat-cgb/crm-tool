@@ -13,9 +13,9 @@ import { getEmailProvider, getSenderIdentity } from '@/lib/email/providers/facto
 import { deliverEmail } from '@/lib/email/sender';
 
 import { DIYAA_ACTOR } from '../core/constants';
-import type { DraftPayload } from './schema';
+import { realDate, type DraftPayload } from './schema';
 import { isSuppressed, normaliseEmail } from './suppressions';
-import { signUnsubscribeToken, unsubscribePageUrl, unsubscribeUrl } from './unsubscribe-token';
+import { signUnsubscribeToken, unsubscribeBaseOk, unsubscribePageUrl, unsubscribeUrl } from './unsubscribe-token';
 
 /**
  * Approve & send for Diyaa's email drafts. Only the record's owner sends, and
@@ -34,11 +34,6 @@ export type SendDraftResult =
   | { ok: false; code: 'not_found' | 'not_owner' | 'suppressed' | 'not_pending' | 'invalid' | 'send_failed'; message: string };
 
 const CONTROL = /[\u0000-\u001f\u007f]/;
-
-function realDate(s: string): boolean {
-  const d = new Date(`${s}T00:00:00Z`);
-  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
-}
 
 const editsSchema = z
   .strictObject({
@@ -198,6 +193,7 @@ export async function sendDiyaaDraftCore(input: { tenantId: string; userId: stri
   const outbound: OutboundMeta = { from: buildFromHeader(who.ownerName, getSenderIdentity()), replyTo: who.ownerEmail };
   if (row.payload.kind === 'first_touch') {
     const token = signUnsubscribeToken({ tenantId, email: to });
+    if (!unsubscribeBaseOk()) return { ok: false, code: 'send_failed', message: 'The app URL is not an https address, so first-touch emails cannot be sent.' };
     if (!token) return { ok: false, code: 'send_failed', message: 'Unsubscribe links are not configured, so first-touch emails cannot be sent.' };
     text += `\n\n—\nDon't want these emails? Unsubscribe: ${unsubscribePageUrl(token)}`;
     outbound.headers = { 'List-Unsubscribe': `<${unsubscribeUrl(token)}>`, 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' };

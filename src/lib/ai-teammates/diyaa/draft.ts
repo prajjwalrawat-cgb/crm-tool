@@ -22,7 +22,7 @@ import { loadDraftContext } from './draft-context';
 import { resolveRecipient, type Recipient } from './recipients';
 import { DraftOutputSchema, type DraftKind, type DraftOutput, type DraftPayload } from './schema';
 import { isSuppressed, normaliseEmail } from './suppressions';
-import { signUnsubscribeToken } from './unsubscribe-token';
+import { signUnsubscribeToken, unsubscribeBaseOk } from './unsubscribe-token';
 
 /**
  * Diyaa's draft run: gate -> recipient -> do-not-email check -> claim -> cost
@@ -60,6 +60,7 @@ export type DraftSkipReason =
   | 'banned_claim'
   | 'hook_reused'
   | 'no_unsubscribe_secret'
+  | 'no_unsubscribe_base_url'
   | 'first_touch_off'
   | 'not_found';
 
@@ -110,6 +111,7 @@ async function draft(args: DraftArgs): Promise<DraftResult> {
     if (!settings.firstTouchEnabled) return skip('first_touch_off');
     // The real token is signed at send time; this only proves a secret is configured.
     if (!signUnsubscribeToken({ tenantId, email: 'gate@check.invalid' })) return skip('no_unsubscribe_secret');
+    if (!unsubscribeBaseOk()) return skip('no_unsubscribe_base_url');
   }
 
   const prompt = loadPrompt('diyaa/prompts/draft.md');

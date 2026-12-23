@@ -117,6 +117,9 @@ async function main() {
   const { next_step: _ns, ...noNext } = good;
   check('DraftOutputSchema rejects a missing next_step', !sch.DraftOutputSchema.safeParse(noNext).success);
   check('DraftOutputSchema accepts a good draft', sch.DraftOutputSchema.safeParse(good).success);
+  check('DraftOutputSchema rejects an impossible next_step date (2026-02-31)', !sch.DraftOutputSchema.safeParse({ ...good, next_step: { text: 'x', date: '2026-02-31' } }).success);
+  check('ClassifyOutputSchema rejects an impossible return_date', !sch.ClassifyOutputSchema.safeParse({ label: 'ooo', confidence: 0.9, return_date: '2026-13-01', reasoning: 'r' }).success);
+  check('ClassifyOutputSchema accepts a real return_date', sch.ClassifyOutputSchema.safeParse({ label: 'ooo', confidence: 0.9, return_date: '2026-12-30', reasoning: 'r' }).success);
   check('DraftOutputSchema rejects a bad date format', !sch.DraftOutputSchema.safeParse({ ...good, next_step: { text: 'x', date: '30/12/2026' } }).success);
   check('ClassifyOutputSchema: label enum + nullable date', sch.ClassifyOutputSchema.safeParse({ label: 'ooo', confidence: 0.9, return_date: null, reasoning: 'auto reply' }).success && !sch.ClassifyOutputSchema.safeParse({ label: 'maybe', confidence: 0.9, return_date: null, reasoning: '' }).success);
   check('prompts load with current versions', loadPrompt('diyaa/prompts/draft.md').version === 'diyaa-draft@2' && loadPrompt('diyaa/prompts/classify.md').version === 'diyaa-classify@1');

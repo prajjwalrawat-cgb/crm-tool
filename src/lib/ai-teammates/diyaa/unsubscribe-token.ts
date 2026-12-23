@@ -54,9 +54,17 @@ export function maskEmail(e: string): string {
 
 // Same expression as appUrl() in src/lib/reports/manager/digest.ts; that module pulls in db and
 // email providers, so it is recomputed here rather than imported.
+function baseUrl(): string {
+  return (process.env.APP_URL ?? process.env.NEXT_PUBLIC_APP_URL ?? 'http://localhost:3000').replace(/\/$/, '');
+}
+
 function absolute(path: string): string {
-  const base = (process.env.APP_URL ?? process.env.NEXT_PUBLIC_APP_URL ?? 'http://localhost:3000').replace(/\/$/, '');
-  return `${base}${path}`;
+  return `${baseUrl()}${path}`;
+}
+
+/** In production an unsubscribe link must be https (the localhost fallback would ship a dead link). */
+export function unsubscribeBaseOk(): boolean {
+  return process.env.NODE_ENV !== 'production' || baseUrl().startsWith('https://');
 }
 
 export function unsubscribeUrl(token: string): string {

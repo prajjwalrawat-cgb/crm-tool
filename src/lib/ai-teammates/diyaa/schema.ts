@@ -10,7 +10,13 @@ import { REPLY_LABELS, type ReplyLabel } from '@/db/schema/diyaa';
 export const DRAFT_KINDS = ['post_call', 'reply', 'idle', 'first_touch'] as const;
 export type DraftKind = (typeof DRAFT_KINDS)[number];
 
-const DATE = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+/** A calendar date that exists (rejects 2026-02-31). */
+export function realDate(s: string): boolean {
+  const d = new Date(`${s}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
+}
+
+const DATE = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(realDate, 'Not a real date.');
 
 export const DraftOutputSchema = z.object({
   subject: z.string().min(1).max(150),

@@ -458,6 +458,19 @@ async function sectionDraft(ctx: Ctx) {
     const rNs = await run({ kind: 'first_touch', entityType: 'prospect', entityId: pFt, sourceRef: null, deps: { create: stub(['cited']).create } });
     process.env.UNSUBSCRIBE_SECRET = 'selftest-unsubscribe-secret';
     check('draft: first_touch without UNSUBSCRIBE_SECRET -> no_unsubscribe_secret', rNs.status === 'skipped' && rNs.reason === 'no_unsubscribe_secret', rNs);
+    // Production needs an https app URL for the unsubscribe link.
+    const env = process.env as Record<string, string | undefined>;
+    const prevEnv = { NODE_ENV: env.NODE_ENV, APP_URL: env.APP_URL, NEXT_PUBLIC_APP_URL: env.NEXT_PUBLIC_APP_URL };
+    const restoreEnv = () => { for (const [k, v] of Object.entries(prevEnv)) { if (v === undefined) delete env[k]; else env[k] = v; } };
+    env.NODE_ENV = 'production';
+    delete env.APP_URL;
+    delete env.NEXT_PUBLIC_APP_URL;
+    const cHttp = stub(['cited']);
+    const rHttp = await run({ kind: 'first_touch', entityType: 'prospect', entityId: pFt, sourceRef: null, deps: { create: cHttp.create } });
+    env.APP_URL = 'http://app.example.test';
+    const rHttp2 = await run({ kind: 'first_touch', entityType: 'prospect', entityId: pFt, sourceRef: null, deps: { create: cHttp.create } });
+    restoreEnv();
+    check('draft: production + no/http APP_URL -> no_unsubscribe_base_url, no Claude call', rHttp.reason === 'no_unsubscribe_base_url' && rHttp2.reason === 'no_unsubscribe_base_url' && cHttp.calls.length === 0, { rHttp, rHttp2, n: cHttp.calls.length });
     const rFt = await run({ kind: 'first_touch', entityType: 'prospect', entityId: pFt, sourceRef: null, deps: { create: stub(['cited']).create } });
     const sFt = await suggestionsFor(pFt);
     const pFtp = sFt[0]?.payload;
@@ -658,6 +671,22 @@ async function sectionSend(ctx: Ctx) {
         /\n\nAsha Rao\nZZ DIY A\n\n—\nDon't want these emails\? Unsubscribe: https?:\/\/\S+\/unsubscribe\/\S+$/.test(m6?.text ?? ''),
       { r6, m6 },
     );
+    {
+      const envs = process.env as Record<string, string | undefined>;
+      const prev = { NODE_ENV: envs.NODE_ENV, APP_URL: envs.APP_URL, NEXT_PUBLIC_APP_URL: envs.NEXT_PUBLIC_APP_URL };
+      envs.NODE_ENV = 'production';
+      delete envs.APP_URL;
+      delete envs.NEXT_PUBLIC_APP_URL;
+      const d6b = await mkDraft({ to: 'fay2@pros.test', kind: 'first_touch', prospect: true });
+      const n6b = seen.length;
+      const r6b = await sendAs(owner, d6b);
+      const sentAfterRefusal = seen.length;
+      envs.APP_URL = 'https://app.example.test';
+      const d6c = await mkDraft({ to: 'fay3@pros.test', kind: 'first_touch', prospect: true });
+      const r6c = await sendAs(owner, d6c);
+      for (const [k, v] of Object.entries(prev)) { if (v === undefined) delete envs[k]; else envs[k] = v; }
+      check('send: production + non-https base URL refuses a first touch (nothing sent); https works', !r6b.ok && r6b.code === 'send_failed' && sentAfterRefusal === n6b && r6c.ok, { r6b, r6c });
+    }
     check('send: first touch email row is on the prospect', e6?.entityType === 'prospect' && e6?.entityId === pros!.id, e6);
 
     // ---- save edits (no send)
@@ -1498,9 +1527,17 @@ async function sectionUnsubscribe(ctx: Ctx) {
       { oc1: [...new Set(oc1)], formAfter, oc2tail: oc2.slice(255) },
     );
 
-    // ---- no GET handler: Next answers 405 for any method the route does not export
+    // ---- GET only redirects to the confirm page; it never lists anyone
+    const eGet = `unsub-get-${stamp}@acme.test`;
+    const tGet = tok.signUnsubscribeToken({ tenantId: A, email: eGet })!;
+    const getRes = await route.GET(new Request(`http://localhost/api/public/unsubscribe/${tGet}`), { params: Promise.resolve({ token: tGet }) });
+    check(
+      'unsubscribe: GET -> 303 to the confirm page, nothing listed',
+      getRes.status === 303 && getRes.headers.get('location') === `/unsubscribe/${tGet}` && (await rowsFor(A, eGet)).length === 0,
+      { status: getRes.status, loc: getRes.headers.get('location') },
+    );
     const mod = route as Record<string, unknown>;
-    check('unsubscribe: GET on the route -> 405 (no GET/HEAD export)', typeof mod.POST === 'function' && !('GET' in mod) && !('HEAD' in mod) && mod.dynamic === 'force-dynamic', Object.keys(mod));
+    check('unsubscribe: route exports GET and POST, force-dynamic', typeof mod.GET === 'function' && typeof mod.POST === 'function' && mod.dynamic === 'force-dynamic', Object.keys(mod));
   } finally {
     if (prevSecret === undefined) delete process.env.UNSUBSCRIBE_SECRET;
     else process.env.UNSUBSCRIBE_SECRET = prevSecret;
