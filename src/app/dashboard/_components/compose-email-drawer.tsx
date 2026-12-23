@@ -60,6 +60,7 @@ export function ComposeEmailDrawer({
     setBody('');
     setToInput(defaultRecipients.join(', '));
     setFieldErrors({});
+    setUnsubscribed([]);
   }, [open, defaultRecipients]);
 
   // Advisory do-not-email warning for the To list. Debounced, ignores stale
@@ -89,7 +90,8 @@ export function ComposeEmailDrawer({
   }, [open, toInput]);
 
   // Hits for addresses still in the To field; stale ones drop out as it is edited.
-  const shownWarnings = unsubscribed.filter((u) => toInput.toLowerCase().includes(u.email));
+  const typed = new Set(toInput.split(',').map((e) => e.trim().toLowerCase()));
+  const shownWarnings = unsubscribed.filter((u) => typed.has(u.email));
 
   // Esc closes + body scroll lock while open.
   useEffect(() => {

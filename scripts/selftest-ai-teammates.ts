@@ -598,7 +598,8 @@ async function sectionView() {
       JSON.stringify(rest) ===
         JSON.stringify({
           id: 's1', field: 'industry', fieldLabel: 'Industry', entityType: 'prospect', entityId: 'e1', entityName: 'Acme',
-          entityHref: '/dashboard/prospects?p=e1', current: null, suggested: 'Textiles', quote: 'we weave cloth', confidence: 0.8,
+          entityHref: '/dashboard/prospects?p=e1', current: null, suggested: 'Textiles', quote: 'we weave cloth',
+          citations: { fallbackHref: '/dashboard/prospects?p=e1', threads: {} }, confidence: 0.8,
           sourceType: 'enrichment', sourceHref: null, createdAt: '2026-12-01T00:00:00.000Z', model: 'm', valueLabels: null, options: null,
         }),
     rest,

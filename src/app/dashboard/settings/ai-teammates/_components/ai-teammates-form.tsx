@@ -100,13 +100,14 @@ export function AiTeammatesForm({
         },
         'diyaa',
       );
-      if (!d.ok) return void toast.error(d.message);
       const r = await saveAiTeammatesSettings({
         enabled,
         settings: { skills: { research: fullAutoAllowed || research.autonomy !== 'full_auto' ? research : { enabled: research.enabled } }, triggers: pickTriggers(triggers), autofillEmptyFields: autofill, dailyCostCapUsd: capNum },
       });
-      if (!r.ok) return void toast.error(r.message);
-      toast.success('AI Teammates settings saved');
+      if (d.ok && r.ok) toast.success('AI Teammates settings saved');
+      else if (d.ok) toast.error(`Diyaa saved; Vedaa: ${r.ok ? '' : r.message}`);
+      else if (r.ok) toast.error(`Vedaa saved; Diyaa: ${d.message}`);
+      else toast.error(`Nothing saved. Diyaa: ${d.message} Vedaa: ${r.message}`);
       router.refresh();
     });
   }
