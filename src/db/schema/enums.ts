@@ -200,6 +200,7 @@ export type IdentityMatchMethod =
 
 /** Today's Focus (0083). */
 export const reminderType = pgEnum('reminder_type', [
+  'hot_reply',
   'overdue_followup',
   'closing_soon',
   'warm_stale',

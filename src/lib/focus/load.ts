@@ -8,7 +8,9 @@ import type { DbExecutor } from '@/lib/db-context';
 import { resolveStageProbabilities } from '@/lib/deals/stage-probability';
 
 import { loadActivity, uuidArrayParam } from './activity';
-import type { DealFacts } from './types';
+import type { DealFacts, HotReplyLabel } from './types';
+
+const HOT_REPLY_WINDOW_MS = 7 * 86_400_000;
 
 /** Open stages that can get reminders. Leads only with include_leads; hold / won / lost never. */
 export const FOCUS_STAGES: DealStage[] = ['qualified', 'proposal', 'negotiation'];
@@ -105,6 +107,31 @@ export async function loadDealFacts(
     reply_recorded_at: Date | string | null;
   }>;
 
+  // Latest interested / meeting_request classification per deal (last 7 days) that nobody has
+  // answered: no outbound email on the deal since it, and its reply draft not rejected.
+  const hotRows = (await tx.execute(sql`
+      SELECT DISTINCT ON (c.entity_id) c.entity_id::text AS deal_id, c.email_id::text AS email_id, c.label,
+             COALESCE(m.sent_at, m.created_at) AS at
+      FROM email_classifications c
+      JOIN email_messages m ON m.id = c.email_id AND m.tenant_id = c.tenant_id
+      WHERE c.tenant_id = ${tenantId}::uuid AND c.entity_type = 'deal'
+        AND c.entity_id = ANY(${uuidArrayParam(dealIds)})
+        AND c.label IN ('interested', 'meeting_request')
+        AND c.created_at > ${new Date(now.getTime() - HOT_REPLY_WINDOW_MS).toISOString()}::timestamptz
+        AND NOT EXISTS (
+          SELECT 1 FROM email_messages o
+          WHERE o.tenant_id = c.tenant_id AND o.entity_type = 'deal' AND o.entity_id = c.entity_id
+            AND o.direction = 'outbound' AND o.created_at > COALESCE(m.sent_at, m.created_at)
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM ai_suggestions s
+          WHERE s.tenant_id = c.tenant_id AND s.agent_key = 'diyaa' AND s.status = 'rejected'
+            AND s.payload->>'inReplyToEmailId' = c.email_id::text
+        )
+      ORDER BY c.entity_id, c.created_at DESC
+    `)) as unknown as Array<{ deal_id: string; email_id: string; label: HotReplyLabel; at: Date | string }>;
+  const hotByDeal = new Map(hotRows.map((h) => [h.deal_id, h]));
+
   const tasksByDeal = new Map<string, DealFacts['openTasks']>();
   for (const t of taskRows) {
     if (!t.dealId) continue;
@@ -120,6 +147,7 @@ export async function loadDealFacts(
     const q = quoteByDeal.get(d.id);
     const sentAt = q?.sent_at ? toDate(q.sent_at) : null;
     const lastInbound = act?.lastInboundAt ?? null;
+    const hot = hotByDeal.get(d.id);
     return {
       dealId: d.id,
       ownerId: d.ownerId!,
@@ -142,6 +170,7 @@ export async function loadDealFacts(
             inboundSince: sentAt !== null && lastInbound !== null && lastInbound.getTime() >= sentAt.getTime(),
           }
         : null,
+      hotReply: hot ? { emailId: hot.email_id, at: toDate(hot.at), label: hot.label } : null,
     };
   });
 }

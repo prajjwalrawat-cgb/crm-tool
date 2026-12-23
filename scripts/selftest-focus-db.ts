@@ -751,6 +751,68 @@ async function main() {
     check('DST: snooze 1d → local 00:00 EST on 2026-03-08', ua.length === 1 && ua[0] === '2026-03-08T05:00:00.000Z', ua);
     check('DST: snooze 3d → local 00:00 EDT on 2026-03-10', ub.length === 1 && ub[0] === '2026-03-10T04:00:00.000Z', ub);
 
+    // ------------------------------------------------------------ hot_reply (Diyaa)
+    {
+      const P = await mk('hot');
+      extraTenants.push(P);
+      const pu = uid('hot1');
+      await db.insert(s.users).values({ id: pu, email: `${pu}@example.test`, firstName: 'Hot', lastName: 'Zz' });
+      await db.insert(s.memberships).values({ tenantId: P, userId: pu, role: 'member' as const });
+      const hd = async (name: string) => deal(P, name, { owner: pu });
+      const inbound = async (dealId: string, sentAt: Date | null) =>
+        ((await db.execute(sql`INSERT INTO email_messages (tenant_id, actor_user_id, provider, direction, status, subject, text_body, sender,
+            entity_type, entity_id, sent_at, created_at)
+          VALUES (${P}, ${pu}, 'gmail', 'inbound', 'delivered', 'Re: hi', 'x', 'client@example.test', 'deal', ${dealId}, ${ts(sentAt)}, ${ts(sentAt ?? ago(1))})
+          RETURNING id`)) as unknown as Array<{ id: string }>)[0]!.id;
+      const classify = async (dealId: string, emailId: string, label: string, createdAt: Date) =>
+        db.execute(sql`INSERT INTO email_classifications (tenant_id, email_id, entity_type, entity_id, label, confidence, body_source, created_at)
+          VALUES (${P}, ${emailId}, 'deal', ${dealId}, ${label}, 0.9, 'gmail', ${ts(createdAt)})`);
+      const hotRows = async (dealId: string) =>
+        ((await db.execute(sql`SELECT status::text, details FROM user_reminders
+          WHERE tenant_id = ${P} AND deal_id = ${dealId} AND type = 'hot_reply'`)) as unknown as Array<{ status: string; details: Record<string, unknown> }>);
+      const hotOpen = async (dealId: string) => (await hotRows(dealId)).filter((r) => r.status === 'open' || r.status === 'snoozed').length;
+
+      const H1 = await hd('hot-interested');
+      const e1 = await inbound(H1, ago(1));
+      await classify(H1, e1, 'interested', ago(1));
+      const H2 = await hd('hot-outbound');
+      const e2 = await inbound(H2, ago(2));
+      await classify(H2, e2, 'meeting_request', ago(2));
+      const H3 = await hd('hot-rejected');
+      const e3 = await inbound(H3, ago(1));
+      await classify(H3, e3, 'interested', ago(1));
+      const H4 = await hd('hot-old');
+      const e4 = await inbound(H4, ago(8));
+      await classify(H4, e4, 'interested', ago(8));
+      const H5 = await hd('hot-notnow');
+      const e5 = await inbound(H5, ago(1));
+      await classify(H5, e5, 'not_now', ago(1));
+
+      await generateForTenant(P, { now: at });
+      check('an interested classification -> hot_reply row after generateForTenant', (await hotOpen(H1)) === 1, await hotRows(H1));
+      const h1d = (await hotRows(H1))[0]?.details ?? {};
+      check('hot_reply details carry emailId, label, at', h1d.emailId === e1 && h1d.label === 'interested' && typeof h1d.at === 'string', h1d);
+      check('meeting_request also fires', (await hotOpen(H2)) === 1);
+      check('not_now does not fire', (await hotRows(H5)).length === 0);
+      check('a classification 8 days old -> no row', (await hotRows(H4)).length === 0);
+      await generateForTenant(P, { now: at });
+      check('the row survives a second generateForTenant', (await hotOpen(H1)) === 1 && (await hotRows(H1)).length === 1, await hotRows(H1));
+
+      await db.execute(sql`INSERT INTO email_messages (tenant_id, actor_user_id, provider, direction, status, subject, text_body, sender,
+          entity_type, entity_id, created_at)
+        VALUES (${P}, ${pu}, 'gmail', 'outbound', 'sent', 'Re: hi', 'thanks', 'me@example.test', 'deal', ${H2}, ${ts(new Date(ago(2).getTime() + 3_600_000))})`);
+      await generateForTenant(P, { now: at });
+      check('an outbound email after it -> resolved on the next refresh', (await hotOpen(H2)) === 0 && (await hotRows(H2))[0]?.status === 'resolved', await hotRows(H2));
+      check('an outbound email on another deal leaves the first alone', (await hotOpen(H1)) === 1);
+
+      await db.execute(sql`INSERT INTO ai_suggestions (tenant_id, entity_type, entity_id, source_type, source_id, confidence, status, model,
+          agent_key, suggestion_type, payload)
+        VALUES (${P}, 'deal', ${H3}, 'agent', ${'zz-' + stamp}, 0.9, 'rejected', 'stub', 'diyaa', 'email_draft', ${JSON.stringify({ inReplyToEmailId: e3 })}::jsonb)`);
+      await generateForTenant(P, { now: at });
+      check('the reply draft rejected -> resolved', (await hotOpen(H3)) === 0 && (await hotRows(H3))[0]?.status === 'resolved', await hotRows(H3));
+      check('hot_reply row is first in its deal rows (TYPE_ORDER)', (await hotOpen(H1)) === 1);
+    }
+
     // ------------------------------------------------------------ morning cron + emails (Task 5)
     {
       const daily = await import('../src/lib/focus/daily');
