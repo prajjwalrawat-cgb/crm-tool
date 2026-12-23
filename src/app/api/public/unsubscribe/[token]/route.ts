@@ -17,14 +17,18 @@ function reply(body: string | null, status: number, extra: Record<string, string
  * POST /api/public/unsubscribe/:token — the confirm page's form (`confirm=1`, 303 to the done page)
  * and RFC 8058 one-click from mail clients (`List-Unsubscribe=One-Click`, 200 "OK").
  *
- * A refused token gets exactly the response a valid one does, so tokens can't be probed. There is
- * deliberately no GET: link scanners follow links, and Next answers 405 for unexported methods.
+ * A refused token gets exactly the response a valid one does, so tokens can't be probed. Only a
+ * good token whose write failed answers differently (503 / the done page's error copy), so mailbox
+ * providers retry and the person isn't told it worked. There is deliberately no GET: link scanners
+ * follow links, and Next answers 405 for unexported methods.
+ *
+ * Rate limits: every POST counts against a wide per-IP bucket (one-click comes from mailbox
+ * providers' servers, which share IPs); form posts also count against the page's 30/min bucket.
  */
 export async function POST(request: Request, ctx: Ctx) {
   const { token } = await ctx.params;
-  if (!(await rateLimitHit(`unsub:${clientIpBucket(request.headers)}`, 30, 60))) {
-    return reply('Too many requests', 429);
-  }
+  const ip = clientIpBucket(request.headers);
+  if (!(await rateLimitHit(`unsub-post:${ip}`, 300, 60))) return reply('Too many requests', 429);
   let form: FormData;
   try {
     form = await request.formData();
@@ -32,12 +36,13 @@ export async function POST(request: Request, ctx: Ctx) {
     return reply('Bad request', 400);
   }
   if (form.get('List-Unsubscribe') === 'One-Click') {
-    await unsubscribeCore(token, 'one_click');
-    return reply('OK', 200);
+    const r = await unsubscribeCore(token, 'one_click');
+    return r.error ? reply('Try again later', 503, { 'Retry-After': '60' }) : reply('OK', 200);
   }
+  if (!(await rateLimitHit(`unsub:${ip}`, 30, 60))) return reply('Too many requests', 429);
   if (form.get('confirm') === '1') {
-    await unsubscribeCore(token, 'link');
-    return reply(null, 303, { Location: '/unsubscribe/done' });
+    const r = await unsubscribeCore(token, 'link');
+    return reply(null, 303, { Location: r.error ? '/unsubscribe/done?error=1' : '/unsubscribe/done' });
   }
   return reply('Bad request', 400);
 }

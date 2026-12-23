@@ -1425,14 +1425,52 @@ async function sectionUnsubscribe(ctx: Ctx) {
       pForeign === null && cForeign.ok === false && rForeign.status === 200 && (await countAll()) === foreignBefore,
       { pForeign, cForeign, status: rForeign.status },
     );
+    const { recentErrors } = await import('../src/lib/observability/events');
+    const unsubErrors = () => recentErrors.recent().filter((e) => e.category === 'diyaa.unsubscribe');
+    const errsBefore = unsubErrors().length;
     const pGhost = await un.unsubscribePreview(tGhost);
     const cGhost = await un.unsubscribeCore(tGhost, 'link');
+    const rGhost = await post(tGhost, 'List-Unsubscribe=One-Click');
     const pNo = await un.unsubscribePreview(tNotUuid);
     const cNo = await un.unsubscribeCore(tNotUuid, 'link');
     check(
-      'unsubscribe: unknown or non-uuid tenant in a validly signed token -> null / not ok, no throw',
-      pGhost === null && cGhost.ok === false && pNo === null && cNo.ok === false,
-      { pGhost, cGhost, pNo, cNo },
+      'unsubscribe: unknown or non-uuid tenant in a validly signed token -> null / not ok (no error flag), success-shaped 200, nothing logged',
+      pGhost === null && cGhost.ok === false && cGhost.error === undefined && rGhost.status === 200 && pNo === null && cNo.ok === false && cNo.error === undefined &&
+        unsubErrors().length === errsBefore,
+      { pGhost, cGhost, ghostStatus: rGhost.status, pNo, cNo, errs: unsubErrors().length - errsBefore },
+    );
+
+    // ---- good token, failing write: Postgres text rejects NUL, so this insert really fails
+    const eNul = `nul\u0000-${stamp}@failing-write.test`;
+    const tNul = tok.signUnsubscribeToken({ tenantId: A, email: eNul })!;
+    const logged: string[] = [];
+    const orig = { error: console.error, warn: console.warn, log: console.log };
+    const spy = (...a: unknown[]) => void logged.push(a.map(String).join(' '));
+    console.error = spy;
+    console.warn = spy;
+    console.log = spy;
+    let cNul: Awaited<ReturnType<typeof un.unsubscribeCore>>;
+    let rNul1: Response;
+    let rNul2: Response;
+    try {
+      cNul = await un.unsubscribeCore(tNul, 'one_click');
+      rNul1 = await post(tNul, 'List-Unsubscribe=One-Click');
+      rNul2 = await post(tNul, 'confirm=1');
+    } finally {
+      Object.assign(console, orig);
+    }
+    const newErrs = unsubErrors().slice(0, unsubErrors().length - errsBefore);
+    check(
+      'unsubscribe: verified token whose write fails -> core {ok:false,error:true}, one-click 503 + Retry-After, form 303 /unsubscribe/done?error=1',
+      cNul.ok === false && cNul.error === true && rNul1.status === 503 && rNul1.headers.get('retry-after') === '60' && /no-store/.test(rNul1.headers.get('cache-control') ?? '') &&
+        rNul2.status === 303 && rNul2.headers.get('location') === '/unsubscribe/done?error=1',
+      { cNul, s1: rNul1.status, s2: rNul2.status, loc: rNul2.headers.get('location') },
+    );
+    check(
+      'unsubscribe: write failure is logged sanitised (no @, no address, no token in message, fields or log output)',
+      newErrs.length === 3 && newErrs.every((e) => !e.message.includes('@') && !JSON.stringify(e.fields ?? {}).includes('@')) &&
+        logged.length > 0 && logged.every((l) => !l.includes('failing-write') && !l.includes(tNul) && !l.includes(tNul.split('.')[1]!)),
+      { newErrs: newErrs.map((e) => ({ m: e.message, f: e.fields })), logged },
     );
 
     // ---- missing secret
@@ -1446,6 +1484,19 @@ async function sectionUnsubscribe(ctx: Ctx) {
     const statuses: number[] = [];
     for (let i = 0; i < 31; i++) statuses.push((await post('garbage', 'confirm=1', ip)).status);
     check('unsubscribe: 31st request in a minute from one IP -> 429', statuses.slice(0, 30).every((x) => x === 303) && statuses[30] === 429, statuses);
+
+    // ---- one-click has its own wide bucket (mailbox providers share IPs); the form keeps 30/min
+    const ip1c = `${ipBase}-1c`;
+    const oc1: number[] = [];
+    for (let i = 0; i < 40; i++) oc1.push((await post('garbage', 'List-Unsubscribe=One-Click', ip1c)).status);
+    const formAfter = (await post('garbage', 'confirm=1', ip1c)).status;
+    const oc2: number[] = [];
+    for (let i = 0; i < 260; i++) oc2.push((await post('garbage', 'List-Unsubscribe=One-Click', ip1c)).status);
+    check(
+      'unsubscribe: 40 one-click POSTs from one IP all 200 and the form bucket is untouched; 301st POST -> 429',
+      oc1.every((x) => x === 200) && formAfter === 303 && oc2.slice(0, 259).every((x) => x === 200) && oc2[259] === 429,
+      { oc1: [...new Set(oc1)], formAfter, oc2tail: oc2.slice(255) },
+    );
 
     // ---- no GET handler: Next answers 405 for any method the route does not export
     const mod = route as Record<string, unknown>;

@@ -22,19 +22,37 @@ function verified(token: string): { tenantId: string; email: string } | null {
   return v && UUID.test(v.tenantId) ? v : null;
 }
 
-/** Lists the token's address for its workspace. Idempotent: a second call is still ok. */
-export async function unsubscribeCore(token: string, source: 'link' | 'one_click'): Promise<{ ok: boolean }> {
+/**
+ * Logs a failure without the underlying error: a driver error's message carries the SQL params
+ * (tenant id, email), and no token or email may reach the logs. Only the Postgres error code goes.
+ */
+function logFailure(stage: 'insert' | 'preview', err: unknown): void {
+  const e = err as { code?: unknown; cause?: { code?: unknown } } | null;
+  const raw = e?.cause?.code ?? e?.code;
+  const pgCode = typeof raw === 'string' && /^[0-9A-Z]{5}$/.test(raw) ? raw : undefined;
+  captureError(new Error(`unsubscribe ${stage} failed`), { category: 'diyaa.unsubscribe', retryable: true, fields: { pgCode } });
+}
+
+/**
+ * Lists the token's address for its workspace. Idempotent: a second call is still ok.
+ * A refused token, or one for a workspace that no longer exists, is `{ok:false}` and logs nothing.
+ * `error: true` means the token was good but the write failed, so the caller should ask for a retry.
+ */
+export async function unsubscribeCore(token: string, source: 'link' | 'one_click'): Promise<{ ok: boolean; error?: true }> {
   const v = verified(token);
   if (!v) return { ok: false };
   try {
-    await runWithSystemContext(v.tenantId, () =>
-      addSuppression({ tenantId: v.tenantId, email: v.email, reason: 'unsubscribe', source, sourceRef: null, createdBy: null }),
+    return await runWithSystemContext(v.tenantId, () =>
+      tenantTransaction(async (tx) => {
+        const t = await tx.select({ id: tenants.id }).from(tenants).where(eq(tenants.id, v.tenantId)).limit(1);
+        if (!t[0]) return { ok: false };
+        await addSuppression({ tenantId: v.tenantId, email: v.email, reason: 'unsubscribe', source, sourceRef: null, createdBy: null }, tx);
+        return { ok: true };
+      }),
     );
-    return { ok: true };
   } catch (err) {
-    // e.g. the workspace was deleted (FK). The caller answers the same either way.
-    captureError(err, { category: 'diyaa.unsubscribe', retryable: false });
-    return { ok: false };
+    logFailure('insert', err);
+    return { ok: false, error: true };
   }
 }
 
@@ -50,7 +68,7 @@ export async function unsubscribePreview(token: string): Promise<{ maskedEmail: 
     if (!name) return null;
     return { maskedEmail: maskEmail(v.email), workspaceName: name };
   } catch (err) {
-    captureError(err, { category: 'diyaa.unsubscribe', retryable: true });
+    logFailure('preview', err);
     return null;
   }
 }
