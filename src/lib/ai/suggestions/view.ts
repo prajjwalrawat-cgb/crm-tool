@@ -49,8 +49,8 @@ export type SuggestionView = {
   agent: { key: AgentKey; name: string; avatar: string } | null;
   /** Structured evidence; Vedaa rows carry `source_url`. */
   evidence: Evidence[];
-  /** The deal the row hangs off, for timeline links in the evidence drawer. */
-  dealId: string | null;
+  /** Where citations link to; see evidenceCitations. */
+  citations: CitationCtx;
   confidence: number;
   sourceType: SuggestionSourceType;
   sourceHref: string | null;
@@ -100,27 +100,30 @@ export function evidenceQuote(evidence: Evidence[]): string | null {
 }
 
 /** Field rows only: narrow a SuggestionRow with isFieldRow first (drafts have no field). */
-export function toSuggestionView(r: {
-  id: string;
-  suggestionType?: 'field_update';
-  field: SuggestionField;
-  entityType: SuggestionEntityType;
-  entityId: string;
-  entityName: string | null;
-  dealId: string | null;
-  currentValueAtSuggestion: SuggestionValue;
-  suggestedValue: SuggestionValue;
-  evidenceQuote: string;
-  agentKey?: string | null;
-  evidence?: unknown[] | null;
-  confidence: number;
-  sourceType: SuggestionSourceType;
-  sourceId: string;
-  createdAt: Date;
-  model: string;
-  valueLabels?: Record<string, string> | null;
-  options?: Array<{ value: string; label: string }> | null;
-}): SuggestionView {
+export function toSuggestionView(
+  r: {
+    id: string;
+    suggestionType?: 'field_update';
+    field: SuggestionField;
+    entityType: SuggestionEntityType;
+    entityId: string;
+    entityName: string | null;
+    dealId: string | null;
+    currentValueAtSuggestion: SuggestionValue;
+    suggestedValue: SuggestionValue;
+    evidenceQuote: string;
+    agentKey?: string | null;
+    evidence?: unknown[] | null;
+    confidence: number;
+    sourceType: SuggestionSourceType;
+    sourceId: string;
+    createdAt: Date;
+    model: string;
+    valueLabels?: Record<string, string> | null;
+    options?: Array<{ value: string; label: string }> | null;
+  },
+  threads?: Record<string, string>,
+): SuggestionView {
   const entityHref =
     r.entityType === 'contact'
       ? `/dashboard/contacts/${r.entityId}`
@@ -145,7 +148,7 @@ export function toSuggestionView(r: {
     quote: r.evidenceQuote,
     agent: toAgent(r.agentKey),
     evidence: toEvidence(r.evidence),
-    dealId: r.dealId,
+    citations: { fallbackHref: r.dealId ? `/dashboard/deals/${r.dealId}` : entityHref, threads: threads ?? {} },
     confidence: r.confidence,
     sourceType: r.sourceType,
     sourceHref,
@@ -202,11 +205,25 @@ export const REPLY_LABEL_TEXT: Record<ReplyLabel, string> = {
 
 export type Citation = { label: string; href: string; external: boolean };
 
+/** Cited email ids in evidence (`email:<id>`), for the server to resolve to threads. */
+export function citedEmailIds(evidence: unknown[] | null | undefined): string[] {
+  const ids = new Set<string>();
+  for (const e of toEvidence(evidence)) if (typeof e.event_id === 'string' && e.event_id.startsWith('email:')) ids.add(e.event_id.slice(6));
+  return [...ids];
+}
+
 /**
  * Links for evidence. `email:<id>` / `call:<id>` / `deal:<id>` event ids go to
  * the app; URLs open externally (http(s) only). Anything unrecognised is skipped.
  */
-export function evidenceCitations(evidence: Evidence[], dealId: string | null): Citation[] {
+export type CitationCtx = {
+  /** The page to fall back to when a cited item has no page of its own (the deal, else the record). */
+  fallbackHref: string | null;
+  /** email_messages.id -> thread id, resolved on the server. */
+  threads: Record<string, string>;
+};
+
+export function evidenceCitations(evidence: Evidence[], ctx: CitationCtx): Citation[] {
   const out: Citation[] = [];
   const add = (c: Citation) => {
     if (!out.some((o) => o.href === c.href)) out.push(c);
@@ -216,24 +233,15 @@ export function evidenceCitations(evidence: Evidence[], dealId: string | null): 
     const [kind, ...rest] = e.event_id.split(':');
     const ref = rest.join(':');
     if (!ref) continue;
-    if (kind === 'email')
-      add({
-        label: 'Email',
-        href: `/dashboard/communications/${encodeURIComponent(ref)}`,
-        external: false,
-      });
-    else if (kind === 'call' && dealId)
-      add({
-        label: 'Call',
-        href: `/dashboard/deals/${dealId}#call-${encodeURIComponent(ref)}`,
-        external: false,
-      });
-    else if (kind === 'deal')
-      add({
-        label: 'Deal timeline',
-        href: `/dashboard/deals/${encodeURIComponent(ref)}`,
-        external: false,
-      });
+    if (kind === 'email') {
+      const thread = Object.hasOwn(ctx.threads, ref) ? ctx.threads[ref] : null;
+      const href = thread ? `/dashboard/communications/${thread}` : ctx.fallbackHref;
+      if (href) add({ label: 'Email', href, external: false });
+    } else if (kind === 'call') {
+      if (ctx.fallbackHref) add({ label: 'Call', href: ctx.fallbackHref, external: false });
+    } else if (kind === 'deal') {
+      add({ label: 'Deal timeline', href: `/dashboard/deals/${encodeURIComponent(ref)}`, external: false });
+    }
   }
   for (const w of evidenceSources(evidence)) add({ label: w.host, href: w.href, external: true });
   return out;
@@ -246,7 +254,7 @@ export type DraftView = {
   kind: string;
   entityName: string | null;
   entityHref: string | null;
-  dealId: string | null;
+  citations: CitationCtx;
   toEmail: string;
   toName: string | null;
   subject: string;
@@ -281,7 +289,7 @@ export function toDraftView(
     confidence: number;
     createdAt: Date;
   },
-  ctx: { viewerId: string; autonomy: DraftView['autonomy'] },
+  ctx: { viewerId: string; autonomy: DraftView['autonomy']; threads: Record<string, string> },
 ): DraftView {
   const obj = (v: unknown): Record<string, unknown> => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
   const p = obj(r.payload);
@@ -310,7 +318,7 @@ export function toDraftView(
     kind: str(p.kind),
     entityName: r.entityName,
     entityHref,
-    dealId: r.dealId,
+    citations: { fallbackHref: r.dealId ? `/dashboard/deals/${r.dealId}` : entityHref, threads: ctx.threads },
     toEmail: str(to.email),
     toName: str(to.name) || null,
     subject: pick('subject', str),

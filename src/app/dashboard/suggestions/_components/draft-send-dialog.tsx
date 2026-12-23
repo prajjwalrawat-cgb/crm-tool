@@ -11,19 +11,7 @@ import { saveDraftEditsAction, sendDiyaaDraftAction } from '../actions';
 import { DialogShell } from './dialog-shell';
 
 /** Edit a Diyaa draft and either save the edits or (owner only) send it. The recipient is read-only. */
-export function DraftSendDialog({
-  d,
-  mode,
-  open,
-  onClose,
-  onSent,
-}: {
-  d: DraftView;
-  mode: 'send' | 'save';
-  open: boolean;
-  onClose: () => void;
-  onSent: () => void;
-}) {
+export function DraftSendDialog({ d, mode, open, onClose, onSent }: { d: DraftView; mode: 'send' | 'save'; open: boolean; onClose: () => void; onSent: () => void }) {
   const router = useRouter();
   const [pending, start] = useTransition();
   const [subject, setSubject] = useState(d.subject);
@@ -73,10 +61,7 @@ export function DraftSendDialog({
         <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className={`${input} w-auto`} />
       </label>
       {error ? (
-        <p
-          role="alert"
-          className="mt-2 rounded border border-rose-300 bg-rose-50 p-2 text-rose-800 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200"
-        >
+        <p role="alert" className="mt-2 rounded border border-rose-300 bg-rose-50 p-2 text-rose-800 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200">
           {error}
         </p>
       ) : null}
@@ -90,13 +75,7 @@ export function DraftSendDialog({
           onClick={submit}
           className="inline-flex items-center gap-1 rounded bg-indigo-600 px-2.5 py-1 font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
         >
-          {pending ? (
-            <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
-          ) : mode === 'send' ? (
-            <Send className="h-3 w-3" aria-hidden />
-          ) : (
-            <Save className="h-3 w-3" aria-hidden />
-          )}
+          {pending ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden /> : mode === 'send' ? <Send className="h-3 w-3" aria-hidden /> : <Save className="h-3 w-3" aria-hidden />}
           {mode === 'send' ? 'Send' : 'Save'}
         </button>
       </div>

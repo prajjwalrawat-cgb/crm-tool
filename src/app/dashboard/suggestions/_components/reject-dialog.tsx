@@ -29,8 +29,13 @@ export function RejectDialog({
 }) {
   const [reason, setReason] = useState<ReviewReasonCode | null>(null);
   const [note, setNote] = useState('');
+  const close = () => {
+    setReason(null);
+    setNote('');
+    onClose();
+  };
   return (
-    <DialogShell open={open} onClose={onClose} busy={pending} title={count > 1 ? `Reject ${count} suggestions` : 'Reject suggestion'}>
+    <DialogShell open={open} onClose={close} busy={pending} title={count > 1 ? `Reject ${count} suggestions` : 'Reject suggestion'}>
       <fieldset className="space-y-1.5">
         <legend className="mb-1 font-medium text-slate-700 dark:text-[#E4E4E7]">Why?{required ? '' : ' (optional)'}</legend>
         {REASON_OPTIONS.map((o) => (
@@ -51,7 +56,7 @@ export function RejectDialog({
         />
       </label>
       <div className="mt-3 flex justify-end gap-2">
-        <button type="button" disabled={pending} onClick={onClose} className="px-2 py-1 text-slate-500 hover:text-slate-800">
+        <button type="button" disabled={pending} onClick={close} className="px-2 py-1 text-slate-500 hover:text-slate-800">
           Cancel
         </button>
         <button

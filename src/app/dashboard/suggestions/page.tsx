@@ -1,10 +1,10 @@
 import Link from 'next/link';
 
 import { withTenantSession } from '@/lib/auth-guard';
-import { isFieldRow, listSuggestions, suggestionScope } from '@/lib/ai/suggestions/service';
+import { isFieldRow, listSuggestions, suggestionScope, threadIdsForEmails } from '@/lib/ai/suggestions/service';
 import type { SuggestionEntityType } from '@/db/schema/ai-suggestions';
 import { getAgentSettings } from '@/lib/ai-teammates/core/settings';
-import { toDraftView, toSuggestionView } from '@/lib/ai/suggestions/view';
+import { citedEmailIds, toDraftView, toSuggestionView } from '@/lib/ai/suggestions/view';
 import { requireMembership } from '@/lib/membership';
 
 import { SuggestionQueue, type QueueItem } from './_components/suggestion-queue';
@@ -55,13 +55,18 @@ export default async function SuggestionsPage({ searchParams }: Props) {
       }),
       getAgentSettings(tenant.id, 'diyaa'),
     ]);
+    const threads = await threadIdsForEmails(
+      tenant.id,
+      rows.flatMap((r) => citedEmailIds(r.evidence)),
+    );
     const items: QueueItem[] = rows.map((r) =>
       isFieldRow(r)
-        ? { kind: 'field', view: toSuggestionView(r) }
+        ? { kind: 'field', view: toSuggestionView(r, threads) }
         : {
             kind: 'draft',
             view: toDraftView(r, {
               viewerId: userId,
+              threads,
               autonomy: diyaa.settings.skills[(r.payload as { kind?: string } | null)?.kind === 'first_touch' ? 'outreach_draft' : 'followup_draft'].autonomy,
             }),
           },

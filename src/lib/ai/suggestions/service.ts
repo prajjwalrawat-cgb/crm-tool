@@ -986,3 +986,16 @@ export async function pendingFollowUpForCall(tenantId: string, callId: string): 
   );
   return r?.id ?? null;
 }
+
+/** email_messages.id -> thread id for cited emails, so evidence links can open the thread. Ids that are not uuids or have no thread are left out. */
+export async function threadIdsForEmails(tenantId: string, ids: string[]): Promise<Record<string, string>> {
+  const valid = [...new Set(ids)].filter((i) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(i));
+  if (valid.length === 0) return {};
+  const rows = await tenantTransaction((tx) =>
+    tx
+      .select({ id: emailMessages.id, threadId: emailMessages.threadId })
+      .from(emailMessages)
+      .where(and(eq(emailMessages.tenantId, tenantId), inArray(emailMessages.id, valid))),
+  );
+  return Object.fromEntries(rows.flatMap((r) => (r.threadId ? [[r.id, r.threadId] as const] : [])));
+}

@@ -25,7 +25,7 @@ export function DraftItem({ d }: { d: DraftView }) {
   const [dialog, setDialog] = useState<null | 'send' | 'save' | 'reject' | 'evidence'>(null);
   const [done, setDone] = useState<null | 'sent' | 'rejected'>(null);
   const close = () => setDialog(null);
-  const citations = evidenceCitations(d.evidence, d.dealId);
+  const citations = evidenceCitations(d.evidence, d.citations);
   const pct = Math.round(d.confidence * 100);
 
   const sendNow = () => {
@@ -67,10 +67,7 @@ export function DraftItem({ d }: { d: DraftView }) {
           {d.agent.name}
         </span>
         {d.classification ? (
-          <span
-            className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-[#181818] dark:text-[#A1A1AA]"
-            title="How Diyaa sorted the reply"
-          >
+          <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-[#181818] dark:text-[#A1A1AA]" title="How Diyaa sorted the reply">
             Reply: {REPLY_LABEL_TEXT[d.classification.label]}
           </span>
         ) : null}
@@ -79,9 +76,7 @@ export function DraftItem({ d }: { d: DraftView }) {
             · {d.entityName}
           </Link>
         ) : null}
-        <span className="ml-auto rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-[#181818] dark:text-[#A1A1AA]">
-          {pct}% confident
-        </span>
+        <span className="ml-auto rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-[#181818] dark:text-[#A1A1AA]">{pct}% confident</span>
       </div>
 
       <dl className="mt-1.5 space-y-0.5 text-slate-700 dark:text-[#E4E4E7]">
@@ -94,9 +89,7 @@ export function DraftItem({ d }: { d: DraftView }) {
           <dd className="font-medium">{d.subject || 'No subject'}</dd>
         </div>
       </dl>
-      <p className="mt-1.5 whitespace-pre-wrap rounded border border-slate-100 bg-slate-50 p-2 text-slate-700 dark:border-[#1F1F1F] dark:bg-[#111] dark:text-[#E4E4E7]">
-        {d.body || 'No body'}
-      </p>
+      <p className="mt-1.5 whitespace-pre-wrap rounded border border-slate-100 bg-slate-50 p-2 text-slate-700 dark:border-[#1F1F1F] dark:bg-[#111] dark:text-[#E4E4E7]">{d.body || 'No body'}</p>
       {d.nextStepText || d.nextStepDate ? (
         <p className="mt-1.5 flex flex-wrap items-center gap-1 text-slate-600 dark:text-[#A1A1AA]">
           <ArrowRight className="h-3 w-3" aria-hidden />
@@ -110,13 +103,7 @@ export function DraftItem({ d }: { d: DraftView }) {
           <span className="text-slate-400">Cited:</span>
           {citations.map((c) =>
             c.external ? (
-              <a
-                key={c.href}
-                href={c.href}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-0.5 text-indigo-600 hover:underline dark:text-indigo-300"
-              >
+              <a key={c.href} href={c.href} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-0.5 text-indigo-600 hover:underline dark:text-indigo-300">
                 {c.label} <ExternalLink className="h-2.5 w-2.5" aria-hidden />
               </a>
             ) : (
@@ -164,7 +151,7 @@ export function DraftItem({ d }: { d: DraftView }) {
         }}
       />
       <RejectDialog open={dialog === 'reject'} onClose={close} onConfirm={reject} pending={pending} required />
-      <EvidenceDrawer open={dialog === 'evidence'} onClose={close} evidence={d.evidence} dealId={d.dealId} />
+      <EvidenceDrawer open={dialog === 'evidence'} onClose={close} evidence={d.evidence} citations={d.citations} />
     </li>
   );
 }

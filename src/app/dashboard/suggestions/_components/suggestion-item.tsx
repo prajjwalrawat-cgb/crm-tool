@@ -246,7 +246,7 @@ export function SuggestionItem({ s, showEntity = false, selectable }: { s: Sugge
           act(() => rejectSuggestion(s.id, note, reasonCode), 'Suggestion rejected');
         }}
       />
-      {s.agent ? <EvidenceDrawer open={dialog === 'evidence'} onClose={() => setDialog(null)} evidence={s.evidence} dealId={s.dealId} /> : null}
+      {s.agent ? <EvidenceDrawer open={dialog === 'evidence'} onClose={() => setDialog(null)} evidence={s.evidence} citations={s.citations} /> : null}
     </li>
   );
 }

@@ -36,7 +36,7 @@ export async function DealSuggestionsCard({
     return [...forDeal, ...forContact];
   });
   if (rows.length === 0) return null;
-  const views = rows.filter(isFieldRow).map(toSuggestionView);
+  const views = rows.filter(isFieldRow).map((r) => toSuggestionView(r));
   const strong = views.filter((v) => v.confidence >= LOW_CONFIDENCE);
   const weak = views.filter((v) => v.confidence < LOW_CONFIDENCE);
   return (
