@@ -80,7 +80,7 @@ export function _resetEmailProviderCache(): void {
   cached = null;
 }
 
-/** Test seam — force a provider (null restores env-based selection). */
+/** Test seam - force a provider (null restores env-based selection). */
 export function setEmailProviderForTest(p: EmailProvider | null): void {
   override = p;
 }
