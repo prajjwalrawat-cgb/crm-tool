@@ -117,11 +117,11 @@ export async function loadDealFacts(
       WHERE c.tenant_id = ${tenantId}::uuid AND c.entity_type = 'deal'
         AND c.entity_id = ANY(${uuidArrayParam(dealIds)})
         AND c.label IN ('interested', 'meeting_request')
-        AND c.created_at > ${new Date(now.getTime() - HOT_REPLY_WINDOW_MS).toISOString()}::timestamptz
+        AND COALESCE(m.sent_at, m.created_at) > ${new Date(now.getTime() - HOT_REPLY_WINDOW_MS).toISOString()}::timestamptz
         AND NOT EXISTS (
           SELECT 1 FROM email_messages o
           WHERE o.tenant_id = c.tenant_id AND o.entity_type = 'deal' AND o.entity_id = c.entity_id
-            AND o.direction = 'outbound' AND o.created_at > COALESCE(m.sent_at, m.created_at)
+            AND o.direction = 'outbound' AND o.status IN ('sent', 'delivered') AND o.created_at > COALESCE(m.sent_at, m.created_at)
         )
         AND NOT EXISTS (
           SELECT 1 FROM ai_suggestions s

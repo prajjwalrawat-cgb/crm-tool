@@ -788,6 +788,16 @@ async function main() {
       const e5 = await inbound(H5, ago(1));
       await classify(H5, e5, 'not_now', ago(1));
 
+      const H6 = await hd('hot-failed-outbound');
+      const e6 = await inbound(H6, ago(1));
+      await classify(H6, e6, 'interested', ago(1));
+      await db.execute(sql`INSERT INTO email_messages (tenant_id, actor_user_id, provider, direction, status, subject, text_body, sender,
+          entity_type, entity_id, created_at)
+        VALUES (${P}, ${pu}, 'gmail', 'outbound', 'failed', 'Re: hi', 'never left', 'me@example.test', 'deal', ${H6}, ${ts(new Date(ago(1).getTime() + 3_600_000))})`);
+      const H7 = await hd('hot-late-classified');
+      const e7 = await inbound(H7, ago(8));
+      await classify(H7, e7, 'interested', ago(0.5));
+
       await generateForTenant(P, { now: at });
       check('an interested classification -> hot_reply row after generateForTenant', (await hotOpen(H1)) === 1, await hotRows(H1));
       const h1d = (await hotRows(H1))[0]?.details ?? {};
@@ -796,6 +806,8 @@ async function main() {
       check('not_now does not fire', (await hotRows(H5)).length === 0);
       check('a classification 8 days old -> no row', (await hotRows(H4)).length === 0);
       await generateForTenant(P, { now: at });
+      check('a failed outbound email does not count as an answer', (await hotOpen(H6)) === 1, await hotRows(H6));
+      check('the 7-day window is the inbound email time, not the classification time', (await hotRows(H7)).length === 0, await hotRows(H7));
       check('the row survives a second generateForTenant', (await hotOpen(H1)) === 1 && (await hotRows(H1)).length === 1, await hotRows(H1));
 
       await db.execute(sql`INSERT INTO email_messages (tenant_id, actor_user_id, provider, direction, status, subject, text_body, sender,
