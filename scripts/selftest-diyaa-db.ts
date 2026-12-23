@@ -1265,6 +1265,55 @@ async function sectionQueue(ctx: Ctx) {
   );
 }
 
+async function sectionSuppressionActions(ctx: Ctx) {
+  const { A, B } = ctx;
+  const { runWithSystemContext } = await import('../src/lib/db-context');
+  const act = await import('../src/lib/ai-teammates/diyaa/suppression-actions');
+  const raw = await import('../src/lib/ai-teammates/diyaa/suppressions');
+  const ADMIN = { tenantId: A, userId: 'admin-1', role: 'admin' as const };
+  const REP = { tenantId: A, userId: 'rep-1', role: 'member' as const };
+  const inA = <T,>(fn: () => Promise<T>) => runWithSystemContext(A, fn);
+
+  const denied = await inA(() => act.addSuppressionCore(REP, 'blocked@z.com'));
+  const none = await inA(() => raw.suppressedAmong(A, ['blocked@z.com']));
+  check('addSuppressionAction non-admin -> forbidden', denied.ok === false && denied.reason === 'forbidden' && none.size === 0, { denied });
+
+  const bad = await inA(() => act.addSuppressionCore(ADMIN, 'not an email'));
+  check('addSuppressionAction invalid email -> invalid', bad.ok === false && bad.reason === 'invalid', bad);
+
+  const added = await inA(() => act.addSuppressionCore(ADMIN, '  Listed@Z.com '));
+  const again = await inA(() => act.addSuppressionCore(ADMIN, 'listed@z.com'));
+  const rows = await inA(() => raw.listSuppressions(A));
+  const mine = rows.find((r) => r.email === 'listed@z.com');
+  check(
+    'addSuppressionAction admin adds manual entry once; duplicate is friendly',
+    added.ok === true && again.ok === false && again.reason === 'invalid' && /already/i.test(again.message) && mine?.reason === 'manual' && mine.source === 'manual' && mine.createdBy === 'admin-1',
+    { added, again, mine },
+  );
+
+  const warnings = await inA(() => act.suppressionWarningsCore(REP, ['LISTED@z.com', 'other@z.com', 'bad address']));
+  check(
+    'suppressionWarningsAction returns the listed address with its date',
+    warnings.length === 1 && warnings[0]!.email === 'listed@z.com' && !Number.isNaN(Date.parse(warnings[0]!.since)),
+    warnings,
+  );
+  const many = await inA(() => act.suppressionWarningsCore(REP, Array.from({ length: 80 }, (_, i) => `p${i}@z.com`)));
+  check('suppressionWarningsAction caps its input and never throws', Array.isArray(many) && many.length === 0, many);
+  const other = await runWithSystemContext(B, () => act.suppressionWarningsCore({ tenantId: B }, ['listed@z.com']));
+  check('suppressionWarningsAction does not leak another tenant', other.length === 0, other);
+
+  const rmDenied = await inA(() => act.removeSuppressionCore(REP, mine!.id));
+  const stillThere = await inA(() => raw.suppressedAmong(A, ['listed@z.com']));
+  check('removeSuppressionAction non-admin -> forbidden', rmDenied.ok === false && rmDenied.reason === 'forbidden' && stillThere.size === 1, rmDenied);
+  const rmOtherTenant = await runWithSystemContext(B, () => act.removeSuppressionCore({ tenantId: B, userId: 'x', role: 'admin' }, mine!.id));
+  const stillThere2 = await inA(() => raw.suppressedAmong(A, ['listed@z.com']));
+  check('removeSuppressionAction cannot remove another tenant row', rmOtherTenant.ok === false && stillThere2.size === 1, rmOtherTenant);
+  const rm = await inA(() => act.removeSuppressionCore(ADMIN, mine!.id));
+  const gone = await inA(() => raw.suppressedAmong(A, ['listed@z.com']));
+  const rmBadId = await inA(() => act.removeSuppressionCore(ADMIN, 'nope'));
+  check('removeSuppressionAction admin removes; bad id not_found', rm.ok === true && gone.size === 0 && rmBadId.ok === false && rmBadId.reason === 'not_found', { rm, rmBadId });
+}
+
 async function main() {
   const { db, client } = await import('../src/db/index');
   const s = await import('../src/db/schema');
@@ -1289,6 +1338,7 @@ async function main() {
     await sectionClassify(ctx);
     await sectionTriggers(ctx);
     await sectionQueue(ctx);
+    await sectionSuppressionActions(ctx);
   } catch (err) {
     check('selftest crashed', false, `${String(err)} | cause: ${String((err as { cause?: unknown }).cause ?? '')}`);
   } finally {

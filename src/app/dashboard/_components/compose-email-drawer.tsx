@@ -10,7 +10,7 @@ import {
 } from 'react';
 import { toast } from 'sonner';
 
-import { sendEmailAction } from '@/app/dashboard/email/actions';
+import { sendEmailAction, suppressionWarningsAction } from '@/app/dashboard/email/actions';
 import { cn } from '@/lib/utils';
 
 type EntityType = 'deal' | 'company' | 'contact';
@@ -51,6 +51,7 @@ export function ComposeEmailDrawer({
   const [toInput, setToInput] = useState(defaultRecipients.join(', '));
   const [pending, startTransition] = useTransition();
   const [fieldErrors, setFieldErrors] = useState<Record<string, string[]>>({});
+  const [unsubscribed, setUnsubscribed] = useState<Array<{ email: string; since: string }>>([]);
 
   // Reset state every time the drawer opens.
   useEffect(() => {
@@ -60,6 +61,35 @@ export function ComposeEmailDrawer({
     setToInput(defaultRecipients.join(', '));
     setFieldErrors({});
   }, [open, defaultRecipients]);
+
+  // Advisory do-not-email warning for the To list. Debounced, ignores stale
+  // answers, and never blocks Send: any failure just shows nothing.
+  useEffect(() => {
+    if (!open) return;
+    const emails = toInput
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.includes('@'))
+      .slice(0, 50);
+    if (emails.length === 0) return;
+    let stale = false;
+    const t = setTimeout(() => {
+      suppressionWarningsAction(emails)
+        .then((hits) => {
+          if (!stale) setUnsubscribed(hits);
+        })
+        .catch(() => {
+          if (!stale) setUnsubscribed([]);
+        });
+    }, 400);
+    return () => {
+      stale = true;
+      clearTimeout(t);
+    };
+  }, [open, toInput]);
+
+  // Hits for addresses still in the To field; stale ones drop out as it is edited.
+  const shownWarnings = unsubscribed.filter((u) => toInput.toLowerCase().includes(u.email));
 
   // Esc closes + body scroll lock while open.
   useEffect(() => {
@@ -180,6 +210,11 @@ export function ComposeEmailDrawer({
                   : 'border-slate-200 focus:border-indigo-500 focus:ring-indigo-500/20',
               )}
             />
+            {shownWarnings.map((u) => (
+              <p key={u.email} className="text-[11px] text-amber-700">
+                {u.email}: This person unsubscribed on {new Date(u.since).toLocaleDateString()}.
+              </p>
+            ))}
           </FormField>
 
           <FormField label="Subject" errors={fieldErrors.subject}>

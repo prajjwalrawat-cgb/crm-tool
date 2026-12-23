@@ -7,12 +7,16 @@ import { z } from 'zod';
 import { emailMessages, type EmailMessage } from '@/db/schema';
 import { recordActivity } from '@/lib/activity/recorder';
 import { checkPermission } from '@/lib/auth-guard';
+import { requireMembership } from '@/lib/membership';
+import { can } from '@/lib/rbac';
+import { requireTenant } from '@/lib/tenant';
 import { attachOutboundMessageToThread } from '@/lib/communications/send-integration';
 import {
   runWithTenantContext,
   tenantTransaction,
 } from '@/lib/db-context';
 import { getEmailProvider, getSenderIdentity } from '@/lib/email/providers/factory';
+import { suppressionWarningsCore } from '@/lib/ai-teammates/diyaa/suppression-actions';
 import { deliverEmail } from '@/lib/email/sender';
 
 const ENTITY_TYPES = ['deal', 'company', 'contact'] as const;
@@ -377,4 +381,24 @@ export async function retryEmailAction(input: {
       return { ok: true, email: finalRow };
     },
   );
+}
+
+/**
+ * Advisory only: which of these recipients are on the do-not-email list, with
+ * the date they were listed. Never blocks Send; any failure yields no warnings.
+ */
+export async function suppressionWarningsAction(
+  emails: string[],
+): Promise<Array<{ email: string; since: string }>> {
+  try {
+    const tenant = await requireTenant();
+    const membership = await requireMembership();
+    // Same people who can send from a deal, company or contact.
+    if (!(['manageDeals', 'manageCompanies', 'manageContacts'] as const).some((p) => can(membership.role, p))) return [];
+    return await runWithTenantContext({ tenantId: tenant.id, userId: membership.userId }, () =>
+      suppressionWarningsCore({ tenantId: tenant.id }, emails),
+    );
+  } catch {
+    return [];
+  }
 }
