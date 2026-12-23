@@ -117,6 +117,8 @@ async function main() {
   const { next_step: _ns, ...noNext } = good;
   check('DraftOutputSchema rejects a missing next_step', !sch.DraftOutputSchema.safeParse(noNext).success);
   check('DraftOutputSchema accepts a good draft', sch.DraftOutputSchema.safeParse(good).success);
+  const eo = await import('../src/lib/ai-teammates/diyaa/email-origin');
+  check('isDiyaaDraftEmail: true only for a row with metadata.diyaaSuggestionId', eo.isDiyaaDraftEmail({ diyaaSuggestionId: 'abc' }) && !eo.isDiyaaDraftEmail({}) && !eo.isDiyaaDraftEmail(null) && !eo.isDiyaaDraftEmail({ diyaaSuggestionId: '' }) && !eo.isDiyaaDraftEmail({ outbound: {} }));
   check('DraftOutputSchema rejects an impossible next_step date (2026-02-31)', !sch.DraftOutputSchema.safeParse({ ...good, next_step: { text: 'x', date: '2026-02-31' } }).success);
   check('ClassifyOutputSchema rejects an impossible return_date', !sch.ClassifyOutputSchema.safeParse({ label: 'ooo', confidence: 0.9, return_date: '2026-13-01', reasoning: 'r' }).success);
   check('ClassifyOutputSchema accepts a real return_date', sch.ClassifyOutputSchema.safeParse({ label: 'ooo', confidence: 0.9, return_date: '2026-12-30', reasoning: 'r' }).success);

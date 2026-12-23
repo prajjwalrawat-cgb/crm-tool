@@ -16,6 +16,7 @@ import {
   tenantTransaction,
 } from '@/lib/db-context';
 import { getEmailProvider, getSenderIdentity } from '@/lib/email/providers/factory';
+import { isDiyaaDraftEmail } from '@/lib/ai-teammates/diyaa/email-origin';
 import { suppressionWarningsCore } from '@/lib/ai-teammates/diyaa/suppression-actions';
 import { deliverEmail } from '@/lib/email/sender';
 
@@ -294,6 +295,10 @@ export async function retryEmailAction(input: {
           ok: false,
           message: 'Email is currently sending — wait for the in-flight attempt to finish',
         };
+      }
+      // A Diyaa draft is re-sent only from its draft card (owner and do-not-email checks live there).
+      if (isDiyaaDraftEmail(existing.metadata)) {
+        return { ok: false, message: 'Resend from the Diyaa draft card' };
       }
       if (existing.retryCount >= MAX_RETRY_ATTEMPTS) {
         return {
