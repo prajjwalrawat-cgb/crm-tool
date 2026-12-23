@@ -13,6 +13,9 @@ import { recordCommunicationEvent } from '@/lib/communications/events/recorder';
 import { attachOrCreateThread } from '@/lib/communications/threads/writer';
 import { tenantTransaction, type DbExecutor } from '@/lib/db-context';
 import { queueDealScoreRecompute } from '@/lib/deals/scoring/queue';
+import type { WorkflowEvents } from '@/lib/inngest/events';
+import { sendWorkflowEvent } from '@/lib/inngest/send';
+import { captureError } from '@/lib/observability';
 
 import { counterpartyAddresses, type ParsedGmailMessage } from './parse';
 
@@ -20,6 +23,13 @@ export type IngestResult =
   | { status: 'created'; emailId: string; entityType: 'deal' | 'contact'; entityId: string; direction: 'inbound' | 'outbound'; needsReview: boolean }
   | { status: 'duplicate' }
   | { status: 'skipped'; reason: 'no_counterparty' | 'no_contact' };
+
+type SendInboundReceived = (name: 'crm/email.inbound_received', data: WorkflowEvents['crm/email.inbound_received']) => Promise<void>;
+let testSend: SendInboundReceived | null = null;
+/** Test seam: stub the crm/email.inbound_received sender. */
+export function setIngestSendForTest(send: SendInboundReceived | null): void {
+  testSend = send;
+}
 
 export type IngestInput = {
   tenantId: string;
@@ -51,13 +61,7 @@ export type IngestInput = {
 export async function ingestSyncedMessage(
   input: IngestInput,
 ): Promise<IngestResult> {
-  const {
-    tenantId,
-    actorUserId,
-    mailboxEmail,
-    message,
-    direction,
-  } = input;
+  const { tenantId, mailboxEmail, message } = input;
 
   // 1. Counterparties (everyone but us + excluded).
   const counterparties = counterpartyAddresses(message, {
@@ -69,6 +73,24 @@ export async function ingestSyncedMessage(
     return { status: 'skipped', reason: 'no_counterparty' };
   }
 
+  const result = await writeMessage(input, counterparties);
+
+  // 9. After the commit (never inside it): a NEW inbound message can be sorted
+  //    by Diyaa. Best-effort: a send failure never fails ingest.
+  if (result.status === 'created' && result.direction === 'inbound') {
+    const data = { tenantId, emailId: result.emailId, entityType: result.entityType, entityId: result.entityId, needsReview: result.needsReview };
+    try {
+      await (testSend ?? sendWorkflowEvent)('crm/email.inbound_received', data);
+    } catch (err) {
+      captureError(err, { category: 'gmail.ingest.inbound-event', severity: 'medium', retryable: false, fields: { tenantId, emailId: result.emailId } });
+    }
+  }
+  return result;
+}
+
+/** Steps 2-8 in one transaction. */
+async function writeMessage(input: IngestInput, counterparties: string[]): Promise<IngestResult> {
+  const { tenantId, actorUserId, mailboxEmail, message, direction } = input;
   return tenantTransaction(async (tx) => {
     // 2. Match counterparties → workspace contacts (case-insensitive email).
     const matched = await tx

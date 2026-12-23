@@ -116,3 +116,13 @@ export const vedaaResearchRequestedEvent = eventType('ai/vedaa.research_requeste
 export const vedaaCardReadyEvent = eventType('ai/vedaa.card_ready', {
   schema: staticSchema<WorkflowEvents['ai/vedaa.card_ready']>(),
 });
+
+/* -------- Diyaa (0086) -------- */
+
+export const emailInboundReceivedEvent = eventType('crm/email.inbound_received', {
+  schema: staticSchema<WorkflowEvents['crm/email.inbound_received']>(),
+});
+
+export const diyaaDraftRequestedEvent = eventType('ai/diyaa.draft_requested', {
+  schema: staticSchema<WorkflowEvents['ai/diyaa.draft_requested']>(),
+});

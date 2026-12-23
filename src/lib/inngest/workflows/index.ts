@@ -73,6 +73,17 @@ import {
   vedaaResearch,
   vedaaResearchHandler,
 } from './ai-teammates';
+import {
+  diyaaDraft,
+  diyaaDraftHandler,
+  diyaaIdleDaily,
+  diyaaOnCallSummarized,
+  diyaaOnCallSummarizedHandler,
+  diyaaOnCardReady,
+  diyaaOnCardReadyHandler,
+  diyaaOnInboundReceived,
+  diyaaOnInboundReceivedHandler,
+} from './diyaa';
 import { fieldRiskScan } from './field';
 import { focusDaily } from './focus';
 import { prospectEnrich, prospectEnrichHandler, prospectMaintenanceDaily } from './prospects';
@@ -108,6 +119,11 @@ registerLocalHandler('crm/prospect.created', (a) => prospectEnrichHandler(a));
 registerLocalHandler('crm/prospect.created', (a) => vedaaOnProspectCreatedHandler(a));
 registerLocalHandler('crm/lead.created', (a) => vedaaOnLeadCreatedHandler(a));
 registerLocalHandler('ai/vedaa.research_requested', (a) => vedaaResearchHandler(a));
+registerLocalHandler('crm/call.summarized', (a) => diyaaOnCallSummarizedHandler(a));
+registerLocalHandler('crm/email.inbound_received', (a) => diyaaOnInboundReceivedHandler(a));
+registerLocalHandler('ai/vedaa.card_ready', (a) => diyaaOnCardReadyHandler(a));
+// The local dispatcher ignores debounce; draft idempotency + supersede cover it.
+registerLocalHandler('ai/diyaa.draft_requested', (a) => diyaaDraftHandler(a));
 
 export {
   callAiSummarize,
@@ -123,6 +139,11 @@ export {
   dealHealthRecompute,
   dealRiskNightly,
   dealScoresNightly,
+  diyaaDraft,
+  diyaaIdleDaily,
+  diyaaOnCallSummarized,
+  diyaaOnCardReady,
+  diyaaOnInboundReceived,
   fieldRiskScan,
   focusDaily,
   forecastSnapshotWeekly,

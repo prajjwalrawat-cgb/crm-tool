@@ -959,6 +959,200 @@ async function sectionClassify(ctx: Ctx) {
   }
 }
 
+async function sectionTriggers(ctx: Ctx) {
+  const { A, inTenant, s, db } = ctx;
+  const { runWithSystemContext } = await import('../src/lib/db-context');
+  const st = await import('../src/lib/ai-teammates/core/settings');
+  const { ingestSyncedMessage, setIngestSendForTest } = await import('../src/lib/email/gmail/ingest');
+  const wf = await import('../src/lib/inngest/workflows/diyaa');
+  type Msg = import('@anthropic-ai/sdk').default.Message;
+
+  const stamp = Date.now();
+  const step = { run: <T>(_id: string, fn: () => Promise<T>) => fn(), sleep: async () => {} };
+  await db.execute(sql`INSERT INTO organization_settings (tenant_id) VALUES (${A}) ON CONFLICT (tenant_id) DO NOTHING`);
+  await db.execute(sql`UPDATE organization_settings SET ai_enabled = true WHERE tenant_id = ${A}`);
+  await runWithSystemContext(A, () => st.updateAgentSettings(A, 'vedaa', { settings: { dailyCostCapUsd: 5 } }, 'selftest'));
+  const setDiyaa = (triggers: Record<string, boolean>, extra: Record<string, unknown> = {}) =>
+    runWithSystemContext(A, () =>
+      st.updateAgentSettings(
+        A,
+        'diyaa',
+        { enabled: true, settings: { skills: { followup_draft: { enabled: true }, outreach_draft: { enabled: true } }, triggers, idleDays: 7, firstTouchEnabled: true, ...extra } } as never,
+        'selftest',
+      ),
+    );
+  await setDiyaa({ call_transcribed: true, deal_idle: true, lead_created: true, email_received: true });
+
+  type Sent = { name: string; data: Record<string, unknown> };
+  let sent: Sent[] = [];
+  const send = async (name: string, data: unknown) => {
+    sent.push({ name, data: data as Record<string, unknown> });
+  };
+  wf.setDiyaaDepsForTest({ send });
+  setIngestSendForTest(send);
+
+  const owner = `zz_diy_town_${stamp}`;
+  await db.insert(s.users).values({ id: owner, email: `${owner}@example.test`, firstName: 'Asha', lastName: 'Rao' });
+  try {
+    await inTenant(A, (tx) => tx.insert(s.memberships).values({ tenantId: A, userId: owner, role: 'member' }));
+    const [co] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.companies).values({ tenantId: A, name: `Trigger Co ${stamp}` } as never).returning());
+    const mkContact = async (email: string) =>
+      (await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.contacts).values({ tenantId: A, companyId: co!.id, firstName: 'Tara', lastName: 'K', email }).returning()))[0]!.id;
+    const mkDeal = async (contactId: string | null, createdAt?: Date) => {
+      const [d] = await inTenant<Array<{ id: string }>>(A, (tx) =>
+        tx
+          .insert(s.deals)
+          .values({ tenantId: A, name: `Trg deal ${Math.random().toString(36).slice(2, 8)}`, stage: 'proposal', companyId: co!.id, contactId, ownerId: owner, expectedCloseDate: '2027-03-31', ...(createdAt && { createdAt }) } as never)
+          .returning(),
+      );
+      if (contactId) await inTenant(A, (tx) => tx.insert(s.dealContacts).values({ tenantId: A, dealId: d!.id, contactId, isPrimary: true }));
+      return d!.id;
+    };
+    const mkCall = async (dealId: string | null) =>
+      (await inTenant<Array<{ id: string }>>(A, (tx) =>
+        tx
+          .insert(s.calls)
+          .values({ tenantId: A, provider: 'mock', providerCallId: `trg-${Math.random()}`, direction: 'outbound', userId: owner, leadId: dealId, fromNumber: '+919800000001', toNumber: '+919811122233', status: 'completed', notes: 'Discussed a pipe order.', startedAt: new Date() } as never)
+          .returning(),
+      ))[0]!.id;
+
+    // ---- ingest -> crm/email.inbound_received
+    const tEmail = `tara.${stamp}@trig.test`;
+    const tContact = await mkContact(tEmail);
+    const tDeal = await mkDeal(tContact);
+    const mailbox = `${owner}@example.test`;
+    const base = { tenantId: A, actorUserId: owner, mailboxEmail: mailbox, excludedDomains: [] as string[], excludedAddresses: [] as string[] };
+    const gmsg = (from: string, to: string, ext: string) => ({
+      externalId: ext, threadId: `th-${stamp}`, subject: 'Re: Pipe quote', snippet: 'Thanks, send it over.', timestamp: Date.now(),
+      from: [{ email: from, name: 'X' }], to: [{ email: to, name: 'Y' }], cc: [],
+    });
+    const ext1 = `trg-in-${stamp}`;
+    sent = [];
+    const i1 = await runWithSystemContext(A, () => ingestSyncedMessage({ ...base, message: gmsg(tEmail, mailbox, ext1), direction: 'inbound' }));
+    const inb = sent.filter((x) => x.name === 'crm/email.inbound_received');
+    check(
+      'trigger: ingest of a new inbound message sends inbound_received once with the email, entity and needsReview',
+      i1.status === 'created' && inb.length === 1 && inb[0]!.data.tenantId === A && inb[0]!.data.emailId === i1.emailId && inb[0]!.data.entityType === 'deal' && inb[0]!.data.entityId === tDeal && inb[0]!.data.needsReview === false,
+      { i1, sent },
+    );
+    sent = [];
+    const i2 = await runWithSystemContext(A, () => ingestSyncedMessage({ ...base, message: gmsg(tEmail, mailbox, ext1), direction: 'inbound' }));
+    check('trigger: re-ingest of the same message sends nothing', i2.status === 'duplicate' && sent.length === 0, { i2, sent });
+    sent = [];
+    const i3 = await runWithSystemContext(A, () => ingestSyncedMessage({ ...base, message: gmsg(mailbox, tEmail, `trg-out-${stamp}`), direction: 'outbound' }));
+    check('trigger: outbound ingest sends nothing', i3.status === 'created' && sent.length === 0, { i3, sent });
+    setIngestSendForTest(async () => {
+      throw new Error('send down');
+    });
+    const i4 = await runWithSystemContext(A, () => ingestSyncedMessage({ ...base, message: gmsg(tEmail, mailbox, `trg-in2-${stamp}`), direction: 'inbound' }));
+    check('trigger: a failing event send never fails ingest', i4.status === 'created', i4);
+    setIngestSendForTest(send);
+
+    // ---- inbound_received -> classification
+    const clsMsg = (text: string) =>
+      ({
+        id: 'm', type: 'message', role: 'assistant', model: 'stub-haiku', stop_reason: 'end_turn', content: [{ type: 'text', text }],
+        usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, server_tool_use: null },
+      }) as unknown as Msg;
+    wf.setDiyaaDepsForTest({ send, classify: { create: async () => clsMsg(JSON.stringify({ label: 'other', confidence: 0.9, return_date: null, reasoning: 'stub' })), fetchBody: async () => 'Thanks.' } });
+    const rIn = await wf.diyaaOnInboundReceivedHandler({ event: { data: { tenantId: A, emailId: i1.status === 'created' ? i1.emailId : '', entityType: 'deal', entityId: tDeal, needsReview: false } }, step });
+    const clsRows = (await db.execute(sql`SELECT label FROM email_classifications WHERE tenant_id = ${A} AND email_id = ${i1.status === 'created' ? i1.emailId : null}`)) as unknown as Array<{ label: string }>;
+    check('trigger: inbound_received handler classifies the reply', rIn.status === 'succeeded' && clsRows.length === 1 && clsRows[0]!.label === 'other', { rIn, clsRows });
+    wf.setDiyaaDepsForTest({ send });
+
+    // ---- call.summarized -> post_call request
+    const pcDeal = await mkDeal(tContact);
+    const callWithDeal = await mkCall(pcDeal);
+    const callNoDeal = await mkCall(null);
+    sent = [];
+    const rc1 = await wf.diyaaOnCallSummarizedHandler({ event: { data: { tenantId: A, callId: callWithDeal } }, step });
+    check(
+      'trigger: call.summarized for a call with a deal -> one draft_requested post_call',
+      rc1.status === 'sent' && sent.length === 1 && sent[0]!.name === 'ai/diyaa.draft_requested' &&
+        JSON.stringify(sent[0]!.data) === JSON.stringify({ tenantId: A, kind: 'post_call', entityType: 'deal', entityId: pcDeal, sourceRef: callWithDeal }),
+      { rc1, sent },
+    );
+    sent = [];
+    const rc2 = await wf.diyaaOnCallSummarizedHandler({ event: { data: { tenantId: A, callId: callNoDeal } }, step });
+    check('trigger: call.summarized for a call with no deal -> noop', rc2.status === 'noop' && sent.length === 0, { rc2, sent });
+
+    // ---- card_ready -> first_touch request
+    const cardId = '00000000-0000-4000-8000-00000000c0de';
+    const prospectId = '00000000-0000-4000-8000-0000000000aa';
+    sent = [];
+    const rk1 = await wf.diyaaOnCardReadyHandler({ event: { data: { tenantId: A, cardId, entityType: 'company', entityId: co!.id } }, step });
+    check('trigger: card_ready for a company -> noop', rk1.status === 'noop' && sent.length === 0, { rk1, sent });
+    const rk2 = await wf.diyaaOnCardReadyHandler({ event: { data: { tenantId: A, cardId, entityType: 'prospect', entityId: prospectId } }, step });
+    check(
+      'trigger: card_ready for a prospect -> first_touch request',
+      rk2.status === 'sent' && sent.length === 1 && sent[0]!.name === 'ai/diyaa.draft_requested' &&
+        JSON.stringify(sent[0]!.data) === JSON.stringify({ tenantId: A, kind: 'first_touch', entityType: 'prospect', entityId: prospectId, sourceRef: cardId }),
+      { rk2, sent },
+    );
+
+    // ---- diyaaDraft handler
+    const tomorrow = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10);
+    const okCreate = async (p: unknown) => {
+      const user = String(((p as { messages: Array<{ content: unknown }> }).messages[0]?.content) ?? '');
+      const ev = /\[((?:call|deal|note|email|prospect|stage_change):[0-9a-f-]{36})\]/.exec(user)?.[1] ?? 'none';
+      return {
+        ...clsMsg(
+          JSON.stringify({
+            subject: 'Following up on our call', body: 'Thanks for the call today.', claims: [{ text: 'We spoke today.', event_id: ev }], about_us: [], hook: null,
+            cta: 'Friday call?', next_step: { text: 'Send quote', date: tomorrow }, reasoning: 'Follow-up.', confidence: 0.8,
+          }),
+        ),
+        model: 'stub-sonnet',
+      } as Msg;
+    };
+    const dDeal = await mkDeal(tContact);
+    const dCall = await mkCall(dDeal);
+    wf.setDiyaaDepsForTest({ send, draft: { create: okCreate } });
+    const rd1 = await wf.diyaaDraftHandler({ event: { data: { tenantId: A, kind: 'post_call', entityType: 'deal', entityId: dDeal, sourceRef: dCall } }, step });
+    check('trigger: diyaaDraft handler runs runDiyaaDraft (succeeded, suggestion created)', rd1.status === 'succeeded' && !!rd1.suggestionId, rd1);
+    const dCall2 = await mkCall(dDeal);
+    wf.setDiyaaDepsForTest({ send, draft: { create: async () => { throw new Error('network down'); } } });
+    const threw = await throws(() => wf.diyaaDraftHandler({ event: { data: { tenantId: A, kind: 'post_call', entityType: 'deal', entityId: dDeal, sourceRef: dCall2 } }, step }));
+    check('trigger: diyaaDraft handler throws inside the step on a retryable failure', threw);
+    wf.setDiyaaDepsForTest({ send });
+
+    // ---- idle cron
+    const DAY = 86_400_000;
+    const idleIds: string[] = [];
+    for (let i = 0; i < 60; i++) idleIds.push(await mkDeal(tContact, new Date(Date.now() - (30 + i) * DAY)));
+    // Oldest of all, but a call logged yesterday.
+    const busy = await mkDeal(tContact, new Date(Date.now() - 200 * DAY));
+    await db.execute(sql`INSERT INTO activity_logs (tenant_id, actor_user_id, entity_type, entity_id, action, metadata) VALUES (${A}, ${owner}, 'deal', ${busy}, 'call_logged', ${JSON.stringify({ occurredAt: new Date(Date.now() - DAY).toISOString() })}::jsonb)`);
+    // Second oldest, already drafted for this idle period: a succeeded idle run after its last activity.
+    const drafted = await mkDeal(tContact, new Date(Date.now() - 190 * DAY));
+    await db.execute(sql`INSERT INTO agent_runs (tenant_id, agent_key, skill, trigger, entity_type, entity_id, idempotency_key, status) VALUES (${A}, 'diyaa', 'followup_draft', 'deal_idle', 'deal', ${drafted}, ${`trg-idle-${stamp}`}, 'succeeded')`);
+    // Closed and ownerless deals never count.
+    const [lost] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.deals).values({ tenantId: A, name: 'Trg lost', stage: 'lost', lostReason: 'Price', companyId: co!.id, ownerId: owner, createdAt: new Date(Date.now() - 300 * DAY) } as never).returning());
+    const [noOwner] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.deals).values({ tenantId: A, name: 'Trg no owner', stage: 'proposal', companyId: co!.id, expectedCloseDate: '2027-03-31', createdAt: new Date(Date.now() - 300 * DAY) } as never).returning());
+
+    sent = [];
+    await wf.diyaaIdleDailyHandler({ step });
+    const idleA = sent.filter((x) => x.name === 'ai/diyaa.draft_requested' && x.data.tenantId === A);
+    const idleTargets = idleA.map((x) => x.data.entityId as string);
+    check('idle cron: 60 idle deals -> 50 requests, all kind idle on deals', idleA.length === 50 && idleA.every((x) => x.data.kind === 'idle' && x.data.entityType === 'deal'), { n: idleA.length });
+    check('idle cron: oldest first (the 50 oldest idle deals)', JSON.stringify(idleTargets) === JSON.stringify(idleIds.slice(10).reverse()), { first: idleTargets.slice(0, 3) });
+    const firstRef = idleA[0]?.data.sourceRef as string | undefined;
+    check('idle cron: sourceRef is the last activity ISO (created_at when no activity)', !!firstRef && Math.abs(Date.parse(firstRef) - (Date.now() - 89 * DAY)) < 60_000, firstRef);
+    check('idle cron: a deal with activity yesterday -> none', !idleTargets.includes(busy));
+    check('idle cron: a deal already drafted for this idle period -> none', !idleTargets.includes(drafted));
+    check('idle cron: lost and ownerless deals -> none', !idleTargets.includes(lost!.id) && !idleTargets.includes(noOwner!.id));
+
+    await setDiyaa({ call_transcribed: true, deal_idle: false, lead_created: true, email_received: true });
+    sent = [];
+    await wf.diyaaIdleDailyHandler({ step });
+    check('idle cron: Diyaa idle trigger off -> none', sent.filter((x) => x.data.tenantId === A).length === 0, sent.length);
+  } finally {
+    wf.setDiyaaDepsForTest(null);
+    setIngestSendForTest(null);
+    await db.execute(sql`DELETE FROM users WHERE id = ${owner}`);
+  }
+}
+
 async function main() {
   const { db, client } = await import('../src/db/index');
   const s = await import('../src/db/schema');
@@ -981,6 +1175,7 @@ async function main() {
     await sectionDraft(ctx);
     await sectionSend(ctx);
     await sectionClassify(ctx);
+    await sectionTriggers(ctx);
   } catch (err) {
     check('selftest crashed', false, `${String(err)} | cause: ${String((err as { cause?: unknown }).cause ?? '')}`);
   } finally {
