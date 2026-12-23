@@ -3,6 +3,7 @@
 import { revalidatePath } from 'next/cache';
 import { z } from 'zod';
 
+import { saveDraftEditsCore, sendDiyaaDraftCore, type DraftEdits, type SendDraftResult } from '@/lib/ai-teammates/diyaa/send';
 import { withTenantSession } from '@/lib/auth-guard';
 import { defaultAppliers } from '@/lib/ai/suggestions/appliers';
 import { decideSuggestion, type DecideResult } from '@/lib/ai/suggestions/service';
@@ -42,6 +43,32 @@ export async function rejectSuggestion(suggestionId: string, decisionNote?: stri
 
 export async function editAndAcceptSuggestion(suggestionId: string, value: unknown, decisionNote?: string | null): Promise<DecideResult> {
   return run({ id: suggestionId, action: 'edit', value, note: decisionNote });
+}
+
+/**
+ * Send a Diyaa email draft. Owner only (sendDiyaaDraftCore checks); the
+ * recipient is always the drafted one, so there is no recipient argument.
+ */
+export async function sendDiyaaDraftAction(suggestionId: string, edits?: DraftEdits): Promise<SendDraftResult> {
+  const out = await withTenantSession(async ({ tenant, userId }) => {
+    const m = await requireMembership();
+    if (m.role === 'viewer') return { ok: false as const, code: 'not_owner' as const, message: 'Viewers cannot send drafts.' };
+    return await sendDiyaaDraftCore({ tenantId: tenant.id, userId, suggestionId, edits });
+  });
+  revalidatePath('/dashboard/suggestions');
+  revalidatePath('/dashboard/deals', 'layout');
+  revalidatePath('/dashboard/prospects');
+  return out;
+}
+
+/** Save edits to a Diyaa draft without sending (owner, or a manager / admin in scope). */
+export async function saveDraftEditsAction(suggestionId: string, edits: DraftEdits): Promise<{ ok: true } | { ok: false; message: string }> {
+  const out = await withTenantSession(async ({ tenant, userId }) => {
+    await requireMembership();
+    return await saveDraftEditsCore({ tenantId: tenant.id, userId, suggestionId, edits });
+  });
+  revalidatePath('/dashboard/suggestions');
+  return out;
 }
 
 export type BulkResult = { accepted: number; rejected: number; failed: Array<{ id: string; message: string }> };

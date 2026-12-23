@@ -498,6 +498,18 @@ const FROM_JOINS = sql`
       LEFT JOIN companies co ON s.entity_type = 'company' AND co.id = s.entity_id AND co.tenant_id = s.tenant_id
       LEFT JOIN prospects p ON s.entity_type = 'prospect' AND p.id = s.entity_id AND p.tenant_id = s.tenant_id`;
 
+/** The suggestion's owner by the rule above, or null when the row or its owner is missing. Caller must be in a tenant context. */
+export async function suggestionOwnerId(tenantId: string, suggestionId: string): Promise<string | null> {
+  const rows = (await tenantTransaction((tx) =>
+    tx.execute(sql`
+      SELECT ${ownerExpr} AS owner_id
+      ${FROM_JOINS}
+      WHERE s.tenant_id = ${tenantId}::uuid AND s.id = ${suggestionId}::uuid
+      LIMIT 1`),
+  )) as unknown as Array<{ owner_id: string | null }>;
+  return rows[0]?.owner_id ?? null;
+}
+
 function scopeSql(scope: SuggestionScope) {
   if (scope.userIds === null) return sql`TRUE`;
   if (scope.userIds.length === 0) return sql`FALSE`;

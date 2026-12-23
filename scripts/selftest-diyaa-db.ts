@@ -485,6 +485,204 @@ async function sectionDraft(ctx: Ctx) {
   }
 }
 
+async function sectionSend(ctx: Ctx) {
+  const { A, inTenant, s, db } = ctx;
+  const { runWithTenantContext } = await import('../src/lib/db-context');
+  const { setEmailProviderForTest, getSenderIdentity } = await import('../src/lib/email/providers/factory');
+  const { buildFromHeader } = await import('../src/lib/email/from');
+  const { suggestionOwnerId } = await import('../src/lib/ai/suggestions/service');
+  const { addSuppression } = await import('../src/lib/ai-teammates/diyaa/suppressions');
+  const send = await import('../src/lib/ai-teammates/diyaa/send');
+  type Sent = import('../src/lib/email/providers/types').EmailMessageToSend;
+
+  const stamp = Date.now();
+  const prevSecret = process.env.UNSUBSCRIBE_SECRET;
+  process.env.UNSUBSCRIBE_SECRET = 'selftest-unsubscribe-secret';
+  const owner = `zz_diy_sown_${stamp}`;
+  const manager = `zz_diy_smgr_${stamp}`;
+  await db.insert(s.users).values([
+    { id: owner, email: `${owner}@example.test`, firstName: 'Asha', lastName: 'Rao' },
+    { id: manager, email: `${manager}@example.test`, firstName: 'Mo', lastName: 'Mgr' },
+  ]);
+  const seen: Sent[] = [];
+  let reject = false;
+  setEmailProviderForTest({
+    name: 'console',
+    async send(m) {
+      seen.push(m);
+      await new Promise((r) => setTimeout(r, 30));
+      return reject ? { status: 'rejected', reason: 'stub reject', retryable: true } : { status: 'accepted', providerMessageId: `stub-${seen.length}` };
+    },
+  });
+  // Lib calls run in the caller's tenant context, as the server actions do.
+  const as = <T>(userId: string, fn: () => Promise<T>) => runWithTenantContext({ tenantId: A, userId }, fn);
+  const sendAs = (userId: string, suggestionId: string, edits?: Parameters<typeof send.sendDiyaaDraftCore>[0]['edits']) =>
+    as(userId, () => send.sendDiyaaDraftCore({ tenantId: A, userId, suggestionId, edits }));
+  try {
+    await inTenant(A, (tx) => tx.insert(s.memberships).values([{ tenantId: A, userId: owner, role: 'member' }, { tenantId: A, userId: manager, role: 'manager' }]));
+    const [co] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.companies).values({ tenantId: A, name: `Send Co ${stamp}` } as never).returning());
+    const [deal] = await inTenant<Array<{ id: string }>>(A, (tx) =>
+      tx.insert(s.deals).values({ tenantId: A, name: `Send deal ${stamp}`, stage: 'proposal', companyId: co!.id, ownerId: owner, expectedCloseDate: '2027-03-31' } as never).returning(),
+    );
+    const [pros] = await inTenant<Array<{ id: string }>>(A, (tx) => tx.insert(s.prospects).values({ tenantId: A, companyName: `Send Pros ${stamp}`, sourceTag: 'test', createdBy: owner } as never).returning());
+    const mkDraft = async (opts: { to: string; kind?: string; prospect?: boolean }) => {
+      const prospect = opts.prospect ?? false;
+      const payload = {
+        channel: 'email', kind: opts.kind ?? 'post_call', to: { contactId: null, email: opts.to, name: 'Bob' }, contactId: null, companyId: co!.id,
+        prospectId: prospect ? pros!.id : null, dealId: prospect ? null : deal!.id, subject: 'Following up', body: 'Thanks for the call today.',
+        reasoning: 'r', cited_event_ids: [], cited_source_urls: [], cta: 'Friday?', next_step: { text: 'Call', date: '2027-01-10' }, confidence: 0.8, hook: null,
+      };
+      const [row] = await inTenant<Array<{ id: string }>>(A, (tx) =>
+        tx
+          .insert(s.aiSuggestions)
+          .values({
+            tenantId: A, entityType: prospect ? 'prospect' : 'deal', entityId: prospect ? pros!.id : deal!.id, sourceType: 'agent', sourceId: `send-${crypto.randomUUID()}`,
+            confidence: 0.8, model: 'stub', agentKey: 'diyaa', suggestionType: 'email_draft', payload,
+          } as never)
+          .returning({ id: s.aiSuggestions.id }),
+      );
+      return row!.id;
+    };
+    const sugg = (id: string) =>
+      inTenant<Array<{ status: string; decidedBy: string | null; payload: unknown; editedPayload: unknown }>>(A, (tx) =>
+        tx.select({ status: s.aiSuggestions.status, decidedBy: s.aiSuggestions.decidedBy, payload: s.aiSuggestions.payload, editedPayload: s.aiSuggestions.editedPayload }).from(s.aiSuggestions).where(sql`${s.aiSuggestions.id} = ${id}`),
+      ).then((r) => r[0]!);
+    const emailsFor = (id: string) =>
+      inTenant<Array<typeof s.emailMessages.$inferSelect>>(A, (tx) => tx.select().from(s.emailMessages).where(sql`${s.emailMessages.idempotencyKey} = ${`diyaa:${id}`}`));
+    const workspace = 'ZZ DIY A';
+
+    // ---- owner send
+    const d1 = await mkDraft({ to: 'bob@acme.test' });
+    check('suggestionOwnerId resolves the deal owner', (await as(owner, () => suggestionOwnerId(A, d1))) === owner);
+    const r1 = await sendAs(owner, d1);
+    const m1 = seen.at(-1);
+    const s1 = await sugg(d1);
+    const e1 = (await emailsFor(d1))[0];
+    check(
+      'send: owner send -> From "<Owner>" <EMAIL_FROM addr>, replyTo owner email, suggestion accepted',
+      r1.ok && seen.length === 1 && m1?.from === buildFromHeader('Asha Rao', getSenderIdentity()) && m1?.from.startsWith('"Asha Rao" <') && m1?.replyTo === `${owner}@example.test` && s1.status === 'accepted' && s1.decidedBy === owner,
+      { r1, m1, s1 },
+    );
+    check(
+      'send: email row is the owner\'s, on the deal, keyed diyaa:<id>, with outbound meta',
+      !!e1 && e1.actorUserId === owner && e1.entityType === 'deal' && e1.entityId === deal!.id && e1.status === 'sent' && (e1.metadata as { diyaaSuggestionId?: string }).diyaaSuggestionId === d1 && JSON.stringify(e1.toRecipients) === '["bob@acme.test"]',
+      e1,
+    );
+    check('send: body ends with owner name + workspace name', m1?.text === `Thanks for the call today.\n\nAsha Rao\n${workspace}`, m1?.text);
+    check('send: follow-up -> no List-Unsubscribe headers, no footer', !m1?.headers?.['List-Unsubscribe'] && !m1?.headers?.['List-Unsubscribe-Post'] && !/Unsubscribe/.test(m1?.text ?? ''), m1);
+    const acts = (await db.execute(sql`SELECT metadata FROM activity_logs WHERE tenant_id = ${A} AND action = 'agent_email_sent' AND entity_id = ${deal!.id}`)) as unknown as Array<{ metadata: Record<string, unknown> }>;
+    check(
+      'send: agent_email_sent activity with actor, sentBy, subject, suggestionId, summary',
+      acts.length === 1 && acts[0]!.metadata.actor === 'agent:diyaa' && acts[0]!.metadata.sentBy === owner && acts[0]!.metadata.subject === 'Following up' && acts[0]!.metadata.suggestionId === d1 && acts[0]!.metadata.summary === 'Diyaa drafted, Asha Rao sent: Following up',
+      acts,
+    );
+    const again = await sendAs(owner, d1);
+    check('send: re-send of an accepted draft -> not_pending, no provider call', !again.ok && again.code === 'not_pending' && seen.length === 1, again);
+
+    // ---- manager
+    const d2 = await mkDraft({ to: 'carl@acme.test' });
+    const r2 = await sendAs(manager, d2);
+    check('send: manager -> not_owner, nothing queued', !r2.ok && r2.code === 'not_owner' && (await emailsFor(d2)).length === 0 && seen.length === 1, r2);
+    check('send: unknown suggestion -> not_found', await sendAs(owner, crypto.randomUUID()).then((r) => !r.ok && r.code === 'not_found'));
+
+    // ---- concurrency
+    const before = seen.length;
+    const [c1, c2] = await Promise.all([sendAs(owner, d2), sendAs(owner, d2)]);
+    check('send: two concurrent sends -> one email_messages row, provider called once, both ok', (await emailsFor(d2)).length === 1 && seen.length === before + 1 && c1.ok && c2.ok && (await sugg(d2)).status === 'accepted', { c1, c2, calls: seen.length - before });
+
+    // ---- provider rejects, then a retry
+    const d3 = await mkDraft({ to: 'dan@acme.test' });
+    reject = true;
+    const r3 = await sendAs(owner, d3);
+    reject = false;
+    const s3 = await sugg(d3);
+    check('send: provider rejects -> send_failed, suggestion still pending', !r3.ok && r3.code === 'send_failed' && s3.status === 'pending' && s3.decidedBy === null, { r3, s3 });
+    const firstRow = (await emailsFor(d3))[0];
+    const r3b = await sendAs(owner, d3);
+    const rows3 = await emailsFor(d3);
+    check('send: a second send retries the same row', r3b.ok && rows3.length === 1 && rows3[0]!.id === firstRow?.id && rows3[0]!.status === 'sent' && (await sugg(d3)).status === 'accepted', { r3b, rows3: rows3.map((r) => [r.id, r.status]) });
+    const d3c = await mkDraft({ to: 'dora@acme.test' });
+    reject = true;
+    await sendAs(owner, d3c);
+    reject = false;
+    const n3c = seen.length;
+    const [x1, x2] = await Promise.all([sendAs(owner, d3c), sendAs(owner, d3c)]);
+    const rows3c = await emailsFor(d3c);
+    check('send: two concurrent retries after a failure -> one provider call, one row, both ok', x1.ok && x2.ok && seen.length === n3c + 1 && rows3c.length === 1 && rows3c[0]!.status === 'sent', { x1, x2, calls: seen.length - n3c });
+
+    // ---- suppressed
+    await as(owner, () => addSuppression({ tenantId: A, email: 'Bob@X.com', reason: 'manual', source: 'manual' }));
+    const d4 = await mkDraft({ to: 'bob@x.com ' });
+    const n4 = seen.length;
+    const r4 = await sendAs(owner, d4);
+    check(
+      'send: suppressed (stored "Bob@X.com", recipient "bob@x.com ") -> suppressed',
+      !r4.ok && r4.code === 'suppressed' && /^bob@x\.com is on the do-not-email list \(since \d{4}-\d{2}-\d{2}\)\.$/.test(r4.message) && seen.length === n4 && (await emailsFor(d4)).length === 0,
+      r4,
+    );
+
+    // ---- edits
+    const d5 = await mkDraft({ to: 'eve@acme.test' });
+    const badEdits = await Promise.all([
+      sendAs(owner, d5, { subject: '' }),
+      sendAs(owner, d5, { subject: 'x'.repeat(151) }),
+      sendAs(owner, d5, { body: 'x'.repeat(10_001) }),
+      sendAs(owner, d5, { nextStepDate: '10/01/2027' }),
+      sendAs(owner, d5, { subject: 'Hi\r\nBcc: z@z.com' }),
+      sendAs(owner, d5, { to: 'attacker@evil.test' } as never),
+    ]);
+    check('send: invalid edits (empty/long subject, long body, bad date, CRLF subject, recipient) -> invalid', badEdits.every((r) => !r.ok && r.code === 'invalid') && (await emailsFor(d5)).length === 0, badEdits);
+    const n5 = seen.length;
+    const r5 = await sendAs(owner, d5, { subject: 'New subject', body: 'Edited body.', nextStepDate: '2027-02-01' });
+    const m5 = seen[n5];
+    const s5 = await sugg(d5);
+    const p5 = s5.payload as { subject: string; body: string; to: { email: string } };
+    const ep5 = s5.editedPayload as { subject?: string; body?: string; to?: { email: string }; next_step?: { date: string } } | null;
+    check(
+      'send: edits change subject/body, recipient unchanged, edited_payload stored and payload untouched',
+      r5.ok && m5?.subject === 'New subject' && m5?.text.startsWith('Edited body.\n\nAsha Rao\n') && JSON.stringify(m5?.to) === '["eve@acme.test"]' &&
+        p5.subject === 'Following up' && p5.body === 'Thanks for the call today.' && ep5?.subject === 'New subject' && ep5?.body === 'Edited body.' && ep5?.to?.email === 'eve@acme.test' && ep5?.next_step?.date === '2027-02-01',
+      { r5, m5, s5 },
+    );
+    check('send: no edits -> edited_payload stays null', s1.editedPayload === null, s1.editedPayload);
+
+    // ---- first touch (prospect)
+    const d6 = await mkDraft({ to: 'Fay@Pros.test', kind: 'first_touch', prospect: true });
+    const n6 = seen.length;
+    const r6 = await sendAs(owner, d6);
+    const m6 = seen[n6];
+    const e6 = (await emailsFor(d6))[0];
+    check(
+      'send: first_touch -> List-Unsubscribe + List-Unsubscribe-Post headers + footer link',
+      r6.ok && /^<https?:\/\/[^>]+\/api\/public\/unsubscribe\/[^>]+>$/.test(m6?.headers?.['List-Unsubscribe'] ?? '') && m6?.headers?.['List-Unsubscribe-Post'] === 'List-Unsubscribe=One-Click' &&
+        /\n\nAsha Rao\nZZ DIY A\n\n—\nDon't want these emails\? Unsubscribe: https?:\/\/\S+\/unsubscribe\/\S+$/.test(m6?.text ?? ''),
+      { r6, m6 },
+    );
+    check('send: first touch email row is on the prospect', e6?.entityType === 'prospect' && e6?.entityId === pros!.id, e6);
+
+    // ---- save edits (no send)
+    const d7 = await mkDraft({ to: 'gus@acme.test' });
+    const n7 = seen.length;
+    const sv = await as(owner, () => send.saveDraftEditsCore({ tenantId: A, userId: owner, suggestionId: d7, edits: { subject: 'Saved subject' } }));
+    const svM = await as(manager, () => send.saveDraftEditsCore({ tenantId: A, userId: manager, suggestionId: d7, edits: { body: 'Manager body' } }));
+    const svBad = await as(owner, () => send.saveDraftEditsCore({ tenantId: A, userId: owner, suggestionId: d7, edits: { subject: '' } }));
+    const s7 = await sugg(d7);
+    const ep7 = s7.editedPayload as { subject?: string; body?: string } | null;
+    check(
+      'save edits: owner and in-scope manager save edited_payload, payload kept, nothing sent',
+      sv.ok && svM.ok && !svBad.ok && s7.status === 'pending' && ep7?.subject === 'Saved subject' && ep7?.body === 'Manager body' && (s7.payload as { subject: string }).subject === 'Following up' && seen.length === n7 && (await emailsFor(d7)).length === 0,
+      { sv, svM, svBad, s7 },
+    );
+    const r7 = await sendAs(owner, d7);
+    check('send: saved edits are what gets sent', r7.ok && seen[n7]?.subject === 'Saved subject' && seen[n7]?.text.startsWith('Manager body\n\n'), seen[n7]);
+  } finally {
+    setEmailProviderForTest(null);
+    if (prevSecret === undefined) delete process.env.UNSUBSCRIBE_SECRET;
+    else process.env.UNSUBSCRIBE_SECRET = prevSecret;
+    await db.execute(sql`DELETE FROM users WHERE id IN (${owner}, ${manager})`);
+  }
+}
+
 async function main() {
   const { db, client } = await import('../src/db/index');
   const s = await import('../src/db/schema');
@@ -505,6 +703,7 @@ async function main() {
     await sectionEmailTransport(ctx);
     await sectionHookReuse(ctx);
     await sectionDraft(ctx);
+    await sectionSend(ctx);
   } catch (err) {
     check('selftest crashed', false, `${String(err)} | cause: ${String((err as { cause?: unknown }).cause ?? '')}`);
   } finally {
