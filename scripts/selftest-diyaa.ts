@@ -124,7 +124,7 @@ async function main() {
   check('ClassifyOutputSchema accepts a real return_date', sch.ClassifyOutputSchema.safeParse({ label: 'ooo', confidence: 0.9, return_date: '2026-12-30', reasoning: 'r' }).success);
   check('DraftOutputSchema rejects a bad date format', !sch.DraftOutputSchema.safeParse({ ...good, next_step: { text: 'x', date: '30/12/2026' } }).success);
   check('ClassifyOutputSchema: label enum + nullable date', sch.ClassifyOutputSchema.safeParse({ label: 'ooo', confidence: 0.9, return_date: null, reasoning: 'auto reply' }).success && !sch.ClassifyOutputSchema.safeParse({ label: 'maybe', confidence: 0.9, return_date: null, reasoning: '' }).success);
-  check('prompts load with current versions', loadPrompt('diyaa/prompts/draft.md').version === 'diyaa-draft@2' && loadPrompt('diyaa/prompts/classify.md').version === 'diyaa-classify@1');
+  check('prompts load with current versions', loadPrompt('diyaa/prompts/draft.md').version === 'diyaa-draft@3' && loadPrompt('diyaa/prompts/classify.md').version === 'diyaa-classify@1');
   // Task 7: run-time Gmail body fetch (stubbed fetch, fixture payload)
   const gm = await import('../src/lib/email/gmail/client');
   const b64u = (t: string) => Buffer.from(t, 'utf8').toString('base64url');
