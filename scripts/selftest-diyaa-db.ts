@@ -1153,6 +1153,118 @@ async function sectionTriggers(ctx: Ctx) {
   }
 }
 
+async function sectionQueue(ctx: Ctx) {
+  const { A, inTenant, s } = ctx;
+  const { runWithTenantContext } = await import('../src/lib/db-context');
+  const svc = await import('../src/lib/ai/suggestions/service');
+  type Appliers = import('../src/lib/ai/suggestions/service').Appliers;
+
+  const stamp = Date.now();
+  const owner = `zz_diy_qown_${stamp}`;
+  const viewer = { userId: owner, role: 'member' as const };
+  const as = <T>(fn: () => Promise<T>) => runWithTenantContext({ tenantId: A, userId: owner }, fn);
+  const applied: string[] = [];
+  const appliers: Appliers = {
+    next_step: async ({ suggestion }) => (applied.push(suggestion.id), { ok: true }),
+  };
+
+  await inTenant(A, (tx) => tx.insert(s.memberships).values({ tenantId: A, userId: owner, role: 'member' }));
+  const [deal] = await inTenant<Array<{ id: string }>>(A, (tx) =>
+    tx.insert(s.deals).values({ tenantId: A, name: `Queue deal ${stamp}`, stage: 'proposal', ownerId: owner, expectedCloseDate: '2027-03-31' } as never).returning(),
+  );
+  const dealId = deal!.id;
+  const payload = {
+    channel: 'email', kind: 'post_call', to: { contactId: null, email: 'bob@acme.test', name: 'Bob' }, contactId: null, companyId: null,
+    prospectId: null, dealId, subject: 'Queue follow-up', body: 'Thanks for the call.', reasoning: 'r', cited_event_ids: [], cited_source_urls: [],
+    cta: 'Friday?', next_step: { text: 'Call', date: '2027-01-10' }, confidence: 0.8, hook: null,
+  };
+  const mk = async (v: Record<string, unknown>) => {
+    const [row] = await inTenant<Array<{ id: string }>>(A, (tx) =>
+      tx
+        .insert(s.aiSuggestions)
+        .values({ tenantId: A, entityType: 'deal', entityId: dealId, sourceType: 'agent', sourceId: `q-${crypto.randomUUID()}`, model: 'stub', ...v } as never)
+        .returning({ id: s.aiSuggestions.id }),
+    );
+    return row!.id;
+  };
+  const draft = await mk({ confidence: 0.8, agentKey: 'diyaa', suggestionType: 'email_draft', payload, evidence: [{ event_id: 'call:1', quote: 'call me' }] });
+  const draft2 = await mk({ confidence: 0.8, agentKey: 'diyaa', suggestionType: 'email_draft', payload });
+  const hi = await mk({ confidence: 0.9, agentKey: 'vedaa', field: 'next_step', suggestedValue: 'Send proposal', evidenceQuote: 'q', evidence: [{ quote: 'q' }] });
+  const lo = await mk({ confidence: 0.7, field: 'next_step', suggestedValue: 'Call back', evidenceQuote: 'q', sourceType: 'email' });
+  const row = (id: string) =>
+    inTenant<Array<{ status: string; reviewReasonCode: string | null }>>(A, (tx) =>
+      tx.select({ status: s.aiSuggestions.status, reviewReasonCode: s.aiSuggestions.reviewReasonCode }).from(s.aiSuggestions).where(sql`${s.aiSuggestions.id} = ${id}`),
+    ).then((r) => r[0]!);
+
+  const scope = { tenantId: A, userIds: [owner] };
+  const list = (extra: Partial<Parameters<typeof svc.listSuggestions>[0]> = {}) =>
+    as(() => svc.listSuggestions({ scope, entity: { type: 'deal', ids: [dealId] }, ...extra }));
+
+  const all = await list();
+  const d = all.find((r) => r.id === draft);
+  check(
+    'queue: list returns email_draft rows with payload',
+    all.length === 4 && d?.suggestionType === 'email_draft' && d.field === null && d.payload.subject === 'Queue follow-up' && d.evidence.length === 1 && d.ownerId === owner && d.dealId === dealId && d.entityName === `Queue deal ${stamp}`,
+    all.map((r) => [r.suggestionType, r.field]),
+  );
+  const drafts = await list({ types: ['email_draft'] });
+  check('queue: type filter email_draft only', drafts.length === 2 && drafts.every((r) => r.suggestionType === 'email_draft'), drafts.map((r) => r.suggestionType));
+  const fields = await list({ types: ['field_update'] });
+  check('queue: type filter field_update only', fields.length === 2 && fields.every((r) => svc.isFieldRow(r)));
+  const conf = await list({ minConfidence: 0.8 });
+  check('queue: minConfidence 0.8 hides 0.7', conf.length === 3 && !conf.some((r) => r.id === lo), conf.map((r) => r.confidence));
+  const diy = await list({ agentKey: 'diyaa' });
+  check('queue: agent diyaa filter', diy.length === 2 && diy.every((r) => r.agentKey === 'diyaa'));
+  const ents = await list({ entityTypes: ['prospect'] });
+  check('queue: entityTypes filter', ents.length === 0 && (await list({ entityTypes: ['deal'] })).length === 4);
+  check('queue: countMyPending counts a draft', (await as(() => svc.countMyPending(A, owner))) === 4);
+
+  const acc = await as(() => svc.decideSuggestion({ tenantId: A, viewer, id: draft, action: 'accept' }, appliers));
+  const edt = await as(() => svc.decideSuggestion({ tenantId: A, viewer, id: draft, action: 'edit', value: 'x' }, appliers));
+  check(
+    'queue: accept on a draft refused',
+    !acc.ok && acc.message === 'Send drafts with Approve & send.' && !edt.ok && edt.message === 'Send drafts with Approve & send.' && (await row(draft)).status === 'pending',
+    { acc, edt },
+  );
+
+  const noCode = await as(() => svc.decideSuggestion({ tenantId: A, viewer, id: draft, action: 'reject' }, appliers));
+  const badCode = await as(() => svc.decideSuggestion({ tenantId: A, viewer, id: draft, action: 'reject', reasonCode: 'bogus' as never }, appliers));
+  const pendingStill = (await row(draft)).status === 'pending';
+  const rej = await as(() => svc.decideSuggestion({ tenantId: A, viewer, id: draft, action: 'reject', reasonCode: 'wrong_tone' }, appliers));
+  const rejRow = await row(draft);
+  check(
+    'queue: reject with reasonCode stores it; agent row without code refused',
+    !noCode.ok && noCode.message === 'Pick a reason.' && !badCode.ok && pendingStill && rej.ok && rejRow.status === 'rejected' && rejRow.reviewReasonCode === 'wrong_tone',
+    { noCode, badCode, rej, rejRow },
+  );
+
+  const bulk = await as(() => svc.bulkDecideSuggestionsCore({ tenantId: A, viewer, ids: [hi, lo, draft2], action: 'accept' }, appliers));
+  check(
+    'queue: bulk accept: a 0.9 field_update accepted, a 0.7 one skipped, a draft skipped',
+    bulk.accepted === 1 && bulk.rejected === 0 && bulk.failed.length === 2 &&
+      bulk.failed.every((f) => f.message === 'Not eligible for bulk approve') && bulk.failed.some((f) => f.id === lo) && bulk.failed.some((f) => f.id === draft2) &&
+      applied.length === 1 && applied[0] === hi && (await row(hi)).status === 'accepted' && (await row(lo)).status === 'pending' && (await row(draft2)).status === 'pending',
+    bulk,
+  );
+
+  const many = Array.from({ length: 51 }, () => crypto.randomUUID());
+  many[0] = lo;
+  const big = await as(() => svc.bulkDecideSuggestionsCore({ tenantId: A, viewer, ids: many, action: 'reject', reasonCode: 'other' }, appliers));
+  check(
+    'queue: 51 ids refused',
+    big.accepted === 0 && big.rejected === 0 && big.failed.length === 1 && big.failed[0]!.id === '*' && big.failed[0]!.message === 'At most 50 at a time.' && (await row(lo)).status === 'pending',
+    big,
+  );
+
+  const bulkRejNo = await as(() => svc.bulkDecideSuggestionsCore({ tenantId: A, viewer, ids: [draft2], action: 'reject' }, appliers));
+  const bulkRej = await as(() => svc.bulkDecideSuggestionsCore({ tenantId: A, viewer, ids: [draft2], action: 'reject', reasonCode: 'duplicate' }, appliers));
+  check(
+    'queue: bulk reject needs a reason for agent rows',
+    bulkRejNo.rejected === 0 && bulkRejNo.failed[0]?.message === 'Pick a reason.' && bulkRej.rejected === 1 && (await row(draft2)).reviewReasonCode === 'duplicate',
+    { bulkRejNo, bulkRej },
+  );
+}
+
 async function main() {
   const { db, client } = await import('../src/db/index');
   const s = await import('../src/db/schema');
@@ -1176,6 +1288,7 @@ async function main() {
     await sectionSend(ctx);
     await sectionClassify(ctx);
     await sectionTriggers(ctx);
+    await sectionQueue(ctx);
   } catch (err) {
     check('selftest crashed', false, `${String(err)} | cause: ${String((err as { cause?: unknown }).cause ?? '')}`);
   } finally {

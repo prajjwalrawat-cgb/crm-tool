@@ -95,8 +95,10 @@ export function evidenceQuote(evidence: Evidence[]): string | null {
   return null;
 }
 
+/** Field rows only: narrow a SuggestionRow with isFieldRow first (drafts have no field). */
 export function toSuggestionView(r: {
   id: string;
+  suggestionType?: 'field_update';
   field: SuggestionField;
   entityType: SuggestionEntityType;
   entityId: string;

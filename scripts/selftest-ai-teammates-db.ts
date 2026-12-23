@@ -448,7 +448,7 @@ async function sectionSuggestions(ctx: Ctx) {
   // ---- autofill hardening
   const sRej = await mk(await mkProspect(`SG rej ${stamp}`, null), 'Paper', 0.95);
   const rejRow = await row(sRej!);
-  await runWithSystemContext(A, () => svc.decideSuggestion({ tenantId: A, viewer, id: sRej!, action: 'reject' }, defaultAppliers));
+  await runWithSystemContext(A, () => svc.decideSuggestion({ tenantId: A, viewer, id: sRej!, action: 'reject', reasonCode: 'wrong_fact' }, defaultAppliers));
   check('suggestions: autofill refuses a rejected suggestion', (await autofillIfEmpty({ tenantId: A, suggestionId: sRej! })) === 'not_eligible' && (await row(sRej!)).status === 'rejected' && (await industryOf(rejRow.entityId)) == null);
 
   check('suggestions: autofill refuses another tenant', (await autofillIfEmpty({ tenantId: ctx.B, suggestionId: sOk! })) === 'not_eligible');
@@ -522,20 +522,23 @@ async function sectionQueue(ctx: Ctx) {
     tx.insert(s.aiSuggestions).values([
       { ...base, field: 'industry', suggestedValue: 'Steel', evidenceQuote: 'q', sourceId: `q-legacy-${stamp}` },
       { ...base, field: 'size_band', suggestedValue: '11-50', evidenceQuote: 'q', sourceId: `q-vedaa-${stamp}`, agentKey: 'vedaa', evidence: [{ source_url: 'https://acme.test' }] },
-      // A draft row: no field, no suggested value. Must never reach the field-based queue or the badge.
+      // A draft row: no field, no suggested value. Listed only as an email_draft row; field-only callers pass types: ['field_update'].
       { ...base, field: null, suggestedValue: null, evidenceQuote: null, sourceId: `q-draft-${stamp}`, agentKey: 'diyaa', suggestionType: 'email_draft', payload: { subject: 'hi' } },
     ]),
   );
   const scope = { tenantId: A, userIds: null };
-  const list = (agentKey?: 'vedaa' | 'none') => runWithSystemContext(A, () => svc.listSuggestions({ scope, entity: { type: 'prospect', ids: [pid] }, agentKey }));
+  const list = (agentKey?: 'vedaa' | 'none') =>
+    runWithSystemContext(A, () => svc.listSuggestions({ scope, entity: { type: 'prospect', ids: [pid] }, agentKey, types: ['field_update'] }));
   const all = await list();
-  check('queue: list returns only field_update rows', all.length === 2 && all.every((r) => r.suggestionType === 'field_update' && r.field !== null), all.map((r) => r.suggestionType));
+  check('queue: field_update filter returns only field rows', all.length === 2 && all.every((r) => r.suggestionType === 'field_update' && r.field !== null), all.map((r) => r.suggestionType));
+  const both = await runWithSystemContext(A, () => svc.listSuggestions({ scope, entity: { type: 'prospect', ids: [pid] } }));
+  check('queue: default lists the draft too, typed as email_draft', both.length === 3 && both.filter((r) => r.suggestionType === 'email_draft' && r.field === null).length === 1, both.map((r) => r.suggestionType));
   const ved = await list('vedaa');
   check('queue: agent filter vedaa', ved.length === 1 && ved[0]!.agentKey === 'vedaa' && Array.isArray(ved[0]!.evidence) && ved[0]!.evidence.length === 1);
   const none = await list('none');
   check('queue: agent filter none', none.length === 1 && none[0]!.agentKey === null);
   const badge = await runWithSystemContext(A, () => svc.countMyPending(A, owner));
-  check('queue: pending badge ignores non-field rows', badge === 2, badge);
+  check('queue: pending badge counts field rows and drafts', badge === 3, badge);
 
   // ---- I2: company suggestions are scoped by the company owner (same reports_to rules as every other entity).
   const rep1 = `rep_c1_${stamp}`;

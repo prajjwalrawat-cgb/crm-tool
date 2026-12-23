@@ -1,4 +1,4 @@
-import { listSuggestions } from '@/lib/ai/suggestions/service';
+import { isFieldRow, listSuggestions } from '@/lib/ai/suggestions/service';
 import { toSuggestionView } from '@/lib/ai/suggestions/view';
 import { withTenantSession } from '@/lib/auth-guard';
 import { listCommentsForEntity } from '@/lib/comments/queries';
@@ -67,7 +67,7 @@ export default async function ProspectsPage({ searchParams }: { searchParams: Se
           scopeP,
           // Pending AI suggestions on this prospect the viewer may review (same scope as the queue).
           scopeP.then((sc) =>
-            listSuggestions({ scope: { tenantId: tenant.id, userIds: sc.userIds }, entity: { type: 'prospect', ids: [openProspect.id] }, limit: 50 }),
+            listSuggestions({ scope: { tenantId: tenant.id, userIds: sc.userIds }, entity: { type: 'prospect', ids: [openProspect.id] }, limit: 50, types: ['field_update'] }),
           ),
         ])
       : [[], [], { knowSomeone: false, priority: false }, { knowSomeone: 0, priority: 0 }, null, []];
@@ -110,7 +110,7 @@ export default async function ProspectsPage({ searchParams }: { searchParams: Se
           authorLookup={authorLookup}
           openProspect={openProspect}
           openHistory={openHistory}
-          openSuggestions={openSuggestions.map((r) => toSuggestionView(r))}
+          openSuggestions={openSuggestions.flatMap((r) => (isFieldRow(r) ? [toSuggestionView(r)] : []))}
           holderInScope={holderInScope}
         />
       </main>

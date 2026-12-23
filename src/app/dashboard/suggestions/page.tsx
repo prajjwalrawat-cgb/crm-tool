@@ -1,7 +1,7 @@
 import Link from 'next/link';
 
 import { withTenantSession } from '@/lib/auth-guard';
-import { listSuggestions, suggestionScope } from '@/lib/ai/suggestions/service';
+import { isFieldRow, listSuggestions, suggestionScope } from '@/lib/ai/suggestions/service';
 import { toSuggestionView } from '@/lib/ai/suggestions/view';
 import { requireMembership } from '@/lib/membership';
 
@@ -67,7 +67,8 @@ export default async function SuggestionsPage({ searchParams }: Props) {
             Not agents
           </Link>
         </nav>
-        <SuggestionQueue items={rows.map(toSuggestionView)} />
+        {/* Draft rows get their own card in the queue UI (PR 2 Task 11); until then only field rows render. */}
+        <SuggestionQueue items={rows.filter(isFieldRow).map(toSuggestionView)} />
       </main>
     );
   });

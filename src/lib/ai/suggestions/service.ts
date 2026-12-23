@@ -15,6 +15,8 @@ import {
   prospects,
   type AiSuggestion,
   type MembershipRole,
+  REVIEW_REASON_CODES,
+  type ReviewReasonCode,
   type SuggestionEntityType,
   type SuggestionField,
   type SuggestionSourceType,
@@ -24,6 +26,8 @@ import {
 } from '@/db/schema';
 import type { AgentKey } from '@/db/schema/ai-teammates';
 import { recordActivity } from '@/lib/activity/recorder';
+import type { Evidence } from '@/lib/ai-teammates/core/suggestions';
+import type { DraftPayload } from '@/lib/ai-teammates/diyaa/schema';
 import { recordAiInvocation } from '@/lib/ai/audit';
 import { tenantTransaction, type DbExecutor } from '@/lib/db-context';
 import { fromMinorUnits } from '@/lib/deals/currency';
@@ -516,19 +520,49 @@ function scopeSql(scope: SuggestionScope) {
   return sql`${ownerExpr} IN (${sql.join(scope.userIds.map((u) => sql`${u}`), sql`, `)})`;
 }
 
-/** The legacy field_update shape: field and evidenceQuote are non-null here (agent draft rows are not read by this pipeline). */
-export type SuggestionRow = Omit<AiSuggestion, 'field' | 'evidenceQuote' | 'suggestedValue'> & {
-  field: SuggestionField;
-  evidenceQuote: string;
-  suggestedValue: SuggestionValue;
+/** The suggestion types the review queue reads. Other types (task, contact_create, ...) have no producer yet. */
+export const QUEUE_TYPES = ['field_update', 'email_draft'] as const;
+export type QueueType = (typeof QUEUE_TYPES)[number];
+
+type RowBase = Omit<AiSuggestion, 'field' | 'evidenceQuote' | 'suggestedValue' | 'suggestionType' | 'payload' | 'editedPayload' | 'evidence'> & {
   ownerId: string | null;
   dealId: string | null;
   entityName: string | null;
+};
+
+/** A field_update: field and evidenceQuote are non-null (the call / email / enrichment pipeline, and agent field proposals). */
+export type FieldSuggestionRow = RowBase & {
+  suggestionType: 'field_update';
+  field: SuggestionField;
+  evidenceQuote: string;
+  suggestedValue: SuggestionValue;
+  payload: unknown;
+  editedPayload: unknown;
+  evidence: unknown[];
   /** product_fit only: offering id -> name, for display (set by listSuggestions). */
   valueLabels: Record<string, string> | null;
   /** product_fit only: the tenant's active offerings, for edit-and-accept. */
   options: Array<{ value: string; label: string }> | null;
 };
+
+/** A Diyaa email draft: no field; the draft is in `payload`, the reviewer's saved edits in `editedPayload`. */
+export type DraftSuggestionRow = RowBase & {
+  suggestionType: 'email_draft';
+  field: null;
+  evidenceQuote: string | null;
+  suggestedValue: SuggestionValue;
+  payload: DraftPayload;
+  editedPayload: Partial<DraftPayload> | null;
+  evidence: Evidence[];
+  valueLabels: null;
+  options: null;
+};
+
+export type SuggestionRow = FieldSuggestionRow | DraftSuggestionRow;
+
+export function isFieldRow(r: SuggestionRow): r is FieldSuggestionRow {
+  return r.suggestionType === 'field_update';
+}
 
 export async function listSuggestions(args: {
   scope: SuggestionScope;
@@ -537,13 +571,22 @@ export async function listSuggestions(args: {
   limit?: number;
   /** A specific agent, or 'none' for rows not written by an agent. */
   agentKey?: AgentKey | 'none';
+  /** Default: both field updates and email drafts. */
+  types?: QueueType[];
+  minConfidence?: number;
+  entityTypes?: SuggestionEntityType[];
 }): Promise<SuggestionRow[]> {
   const agentFilter =
     args.agentKey === 'none' ? sql`AND s.agent_key IS NULL` : args.agentKey ? sql`AND s.agent_key = ${args.agentKey}` : sql``;
   const statuses = args.statuses ?? ['pending'];
+  const types = args.types?.length ? args.types : QUEUE_TYPES;
   const entityFilter = args.entity?.ids.length
     ? sql`AND s.entity_id IN (${sql.join(args.entity.ids.map((i) => sql`${i}::uuid`), sql`, `)})`
     : sql``;
+  const entityTypeFilter = args.entityTypes?.length
+    ? sql`AND s.entity_type IN (${sql.join(args.entityTypes.map((t) => sql`${t}`), sql`, `)})`
+    : sql``;
+  const confFilter = Number.isFinite(args.minConfidence) ? sql`AND s.confidence >= ${args.minConfidence}` : sql``;
   const rows = (await tenantTransaction((tx) =>
     tx.execute(sql`
       SELECT s.*, ${ownerExpr} AS owner_id_resolved,
@@ -552,9 +595,11 @@ export async function listSuggestions(args: {
       ${FROM_JOINS}
       WHERE s.tenant_id = ${args.scope.tenantId}::uuid
         AND s.status IN (${sql.join(statuses.map((x) => sql`${x}`), sql`, `)})
-        AND s.suggestion_type = 'field_update'
+        AND s.suggestion_type IN (${sql.join(types.map((t) => sql`${t}`), sql`, `)})
         AND ${scopeSql(args.scope)}
         ${entityFilter}
+        ${entityTypeFilter}
+        ${confFilter}
         ${agentFilter}
       ORDER BY s.created_at DESC
       LIMIT ${args.limit ?? 200}
@@ -569,7 +614,7 @@ export async function listSuggestions(args: {
  * options. One query, only when a product_fit row is present.
  */
 async function withOfferingLabels(tenantId: string, rows: SuggestionRow[]): Promise<SuggestionRow[]> {
-  if (!rows.some((r) => r.field === 'product_fit')) return rows;
+  if (!rows.some((r) => isFieldRow(r) && r.field === 'product_fit')) return rows;
   const offs = await tenantTransaction((tx) =>
     tx
       .select({ id: offerings.id, name: offerings.name, active: offerings.active })
@@ -579,7 +624,7 @@ async function withOfferingLabels(tenantId: string, rows: SuggestionRow[]): Prom
   );
   const valueLabels = Object.fromEntries(offs.map((o) => [o.id, o.name]));
   const options = offs.filter((o) => o.active).map((o) => ({ value: o.id, label: o.name }));
-  return rows.map((r) => (r.field === 'product_fit' ? { ...r, valueLabels, options } : r));
+  return rows.map((r) => (isFieldRow(r) && r.field === 'product_fit' ? { ...r, valueLabels, options } : r));
 }
 
 /** Ids of the tenant's active offerings (lowercase), for validating a product-fit edit. */
@@ -592,15 +637,12 @@ async function activeOfferingIds(tenantId: string): Promise<string[]> {
 
 function toRow(r: Record<string, unknown>): SuggestionRow {
   const d = (v: unknown) => (v == null ? null : v instanceof Date ? v : new Date(String(v)));
-  return {
+  const base: RowBase = {
     id: String(r.id),
     tenantId: String(r.tenant_id),
     entityType: r.entity_type as SuggestionRow['entityType'],
     entityId: String(r.entity_id),
-    field: r.field as SuggestionField,
     currentValueAtSuggestion: (r.current_value_at_suggestion ?? null) as SuggestionValue,
-    suggestedValue: r.suggested_value as SuggestionValue,
-    evidenceQuote: String(r.evidence_quote),
     sourceType: r.source_type as SuggestionSourceType,
     sourceId: String(r.source_id),
     confidence: Number(r.confidence),
@@ -613,29 +655,50 @@ function toRow(r: Record<string, unknown>): SuggestionRow {
     appliedValue: (r.applied_value ?? null) as SuggestionValue,
     liveValueAtDecision: (r.live_value_at_decision ?? null) as SuggestionValue,
     agentKey: (r.agent_key as string | null) ?? null,
-    suggestionType: (r.suggestion_type ?? 'field_update') as SuggestionRow['suggestionType'],
     targetEntityType: (r.target_entity_type as string | null) ?? null,
     targetEntityId: (r.target_entity_id as string | null) ?? null,
-    payload: r.payload ?? null,
-    evidence: (r.evidence ?? []) as unknown[],
-    editedPayload: r.edited_payload ?? null,
     reviewReasonCode: (r.review_reason_code ?? null) as SuggestionRow['reviewReasonCode'],
     agentRunId: (r.agent_run_id as string | null) ?? null,
     ownerId: (r.owner_id_resolved as string | null) ?? null,
     dealId: (r.deal_id_resolved as string | null) ?? null,
     entityName: (r.entity_name as string | null) ?? null,
+  };
+  const evidence = Array.isArray(r.evidence) ? (r.evidence as unknown[]) : [];
+  if (r.suggestion_type === 'email_draft') {
+    return {
+      ...base,
+      suggestionType: 'email_draft',
+      field: null,
+      evidenceQuote: (r.evidence_quote as string | null) ?? null,
+      suggestedValue: (r.suggested_value ?? null) as SuggestionValue,
+      payload: (r.payload ?? {}) as DraftPayload,
+      editedPayload: (r.edited_payload ?? null) as Partial<DraftPayload> | null,
+      evidence: evidence.filter((e): e is Evidence => typeof e === 'object' && e !== null && !Array.isArray(e)),
+      valueLabels: null,
+      options: null,
+    };
+  }
+  return {
+    ...base,
+    suggestionType: 'field_update',
+    field: r.field as SuggestionField,
+    evidenceQuote: String(r.evidence_quote),
+    suggestedValue: r.suggested_value as SuggestionValue,
+    payload: r.payload ?? null,
+    editedPayload: r.edited_payload ?? null,
+    evidence,
     valueLabels: null,
     options: null,
   };
 }
 
-/** Nav badge: pending suggestions on records the viewer owns. */
+/** Nav badge: pending field updates and email drafts on records the viewer owns. */
 export async function countMyPending(tenantId: string, userId: string): Promise<number> {
   const rows = (await tenantTransaction((tx) =>
     tx.execute(sql`
       SELECT count(*)::int AS n
       ${FROM_JOINS}
-      WHERE s.tenant_id = ${tenantId}::uuid AND s.status = 'pending' AND s.suggestion_type = 'field_update' AND ${ownerExpr} = ${userId}
+      WHERE s.tenant_id = ${tenantId}::uuid AND s.status = 'pending' AND s.suggestion_type IN ('field_update', 'email_draft') AND ${ownerExpr} = ${userId}
     `),
   )) as unknown as Array<{ n: number }>;
   return Number(rows[0]?.n ?? 0);
@@ -644,7 +707,7 @@ export async function countMyPending(tenantId: string, userId: string): Promise<
 /* ------------------------------------------------------------ decisions */
 
 export type ApplyResult = { ok: true } | { ok: false; message: string };
-export type ApplyContext = { tenantId: string; userId: string; role: MembershipRole; suggestion: SuggestionRow; value: SuggestionValue };
+export type ApplyContext = { tenantId: string; userId: string; role: MembershipRole; suggestion: FieldSuggestionRow; value: SuggestionValue };
 export type Appliers = Partial<Record<SuggestionField, (ctx: ApplyContext) => Promise<ApplyResult>>>;
 
 export type DecideInput = {
@@ -655,7 +718,13 @@ export type DecideInput = {
   /** edit only: the user's value (validated like model output). */
   value?: unknown;
   note?: string | null;
+  /** reject only: required for agent rows, optional for the legacy pipeline. Untrusted: validated here. */
+  reasonCode?: ReviewReasonCode | null;
 };
+
+function isReasonCode(v: unknown): v is ReviewReasonCode {
+  return typeof v === 'string' && (REVIEW_REASON_CODES as readonly string[]).includes(v);
+}
 
 export type DecideResult =
   | { ok: true; status: 'accepted' | 'rejected' }
@@ -673,10 +742,13 @@ export async function decideSuggestion(input: DecideInput, appliers: Appliers): 
   const today = new Date().toISOString().slice(0, 10);
 
   if (input.action === 'reject') {
+    const code = input.reasonCode ?? null;
+    if (code !== null && !isReasonCode(code)) return { ok: false, message: 'Pick a reason.' };
+    if (s.agentKey !== null && code === null) return { ok: false, message: 'Pick a reason.' };
     const done = await tenantTransaction(async (tx) => {
       const r = await tx
         .update(aiSuggestions)
-        .set({ status: 'rejected', decidedBy: input.viewer.userId, decidedAt: new Date(), decisionNote: note })
+        .set({ status: 'rejected', decidedBy: input.viewer.userId, decidedAt: new Date(), decisionNote: note, ...(code ? { reviewReasonCode: code } : {}) })
         .where(and(eq(aiSuggestions.id, s.id), eq(aiSuggestions.tenantId, input.tenantId), eq(aiSuggestions.status, 'pending')))
         .returning({ id: aiSuggestions.id });
       if (r.length) await logDecision(tx, s, input.viewer.userId, 'rejected', { note, applied: null });
@@ -684,6 +756,9 @@ export async function decideSuggestion(input: DecideInput, appliers: Appliers): 
     });
     return done ? { ok: true, status: 'rejected' } : { ok: false, message: 'Suggestion was already decided.' };
   }
+
+  // Drafts are accepted only by a successful send (sendDiyaaDraftCore).
+  if (!isFieldRow(s)) return { ok: false, message: 'Send drafts with Approve & send.' };
 
   // Value to apply: the suggestion's, or the user's edit re-validated.
   let value = s.suggestedValue;
@@ -768,11 +843,69 @@ async function findInScope(scope: SuggestionScope, id: string): Promise<Suggesti
       SELECT s.*, ${ownerExpr} AS owner_id_resolved, d.id AS deal_id_resolved,
              ${entityNameExpr} AS entity_name
       ${FROM_JOINS}
-      WHERE s.tenant_id = ${scope.tenantId}::uuid AND s.id = ${id}::uuid AND s.status = 'pending' AND ${scopeSql(scope)}
+      WHERE s.tenant_id = ${scope.tenantId}::uuid AND s.id = ${id}::uuid AND s.status = 'pending'
+        AND s.suggestion_type IN ('field_update', 'email_draft') AND ${scopeSql(scope)}
       LIMIT 1
     `),
   )) as unknown as Array<Record<string, unknown>>;
   return rows[0] ? toRow(rows[0]) : null;
+}
+
+/* ------------------------------------------------------------ bulk */
+
+export const BULK_MAX = 50;
+export const BULK_MIN_CONFIDENCE = 0.8;
+export type BulkResult = { accepted: number; rejected: number; failed: Array<{ id: string; message: string }> };
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Bulk accept / reject; each item goes through decideSuggestion (and its
+ * checks). Accept takes only field updates with confidence >= 0.8, decided
+ * from the rows loaded here, never from the client's selection. More than 50
+ * ids is refused before any work.
+ */
+export async function bulkDecideSuggestionsCore(
+  input: { tenantId: string; viewer: Viewer; ids: unknown; action: 'accept' | 'reject'; reasonCode?: ReviewReasonCode | null; note?: string | null },
+  appliers: Appliers,
+): Promise<BulkResult> {
+  const out: BulkResult = { accepted: 0, rejected: 0, failed: [] };
+  if (!Array.isArray(input.ids)) return { ...out, failed: [{ id: '*', message: 'Nothing selected.' }] };
+  if (input.ids.length > BULK_MAX) return { ...out, failed: [{ id: '*', message: `At most ${BULK_MAX} at a time.` }] };
+  const unique = [...new Set(input.ids.map(String))];
+  const valid = unique.filter((i) => UUID_RE.test(i));
+  for (const i of unique) if (!UUID_RE.test(i)) out.failed.push({ id: i, message: 'Invalid suggestion.' });
+
+  let todo = valid;
+  if (input.action === 'accept' && valid.length) {
+    const scope = await suggestionScope(input.tenantId, input.viewer);
+    const rows = (await tenantTransaction((tx) =>
+      tx.execute(sql`
+        SELECT s.id, s.suggestion_type, s.confidence
+        ${FROM_JOINS}
+        WHERE s.tenant_id = ${input.tenantId}::uuid AND s.status = 'pending' AND ${scopeSql(scope)}
+          AND s.id IN (${sql.join(valid.map((i) => sql`${i}::uuid`), sql`, `)})
+      `),
+    )) as unknown as Array<{ id: string; suggestion_type: string; confidence: number | string }>;
+    const loaded = new Map(rows.map((r) => [String(r.id).toLowerCase(), r]));
+    todo = [];
+    for (const i of valid) {
+      const r = loaded.get(i.toLowerCase());
+      if (!r) out.failed.push({ id: i, message: 'Suggestion not found, or already decided.' });
+      else if (r.suggestion_type !== 'field_update' || Number(r.confidence) < BULK_MIN_CONFIDENCE) out.failed.push({ id: i, message: 'Not eligible for bulk approve' });
+      else todo.push(i);
+    }
+  }
+
+  for (const id of todo) {
+    const r = await decideSuggestion(
+      { tenantId: input.tenantId, viewer: input.viewer, id, action: input.action, note: input.note, reasonCode: input.reasonCode },
+      appliers,
+    );
+    if (r.ok) out[r.status === 'accepted' ? 'accepted' : 'rejected']++;
+    else out.failed.push({ id, message: r.message });
+  }
+  return out;
 }
 
 /** Every decision is an activity_logs row on the deal / contact / prospect, marked AI-originated. */
@@ -818,7 +951,7 @@ export async function suggestionMetrics(tenantId: string, days = 90): Promise<{ 
   const q = (col: 'field' | 'model') =>
     tenantTransaction((tx) =>
       tx.execute(sql`
-        SELECT ${sql.raw(col)} AS key,
+        SELECT ${sql.raw(col === 'field' ? 'COALESCE(field, suggestion_type)' : col)} AS key,
                count(*) FILTER (WHERE status = 'accepted')::int AS accepted,
                count(*) FILTER (WHERE status = 'rejected')::int AS rejected,
                count(*) FILTER (WHERE status = 'stale')::int AS stale,
