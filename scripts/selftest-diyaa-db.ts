@@ -1314,6 +1314,148 @@ async function sectionSuppressionActions(ctx: Ctx) {
   check('removeSuppressionAction admin removes; bad id not_found', rm.ok === true && gone.size === 0 && rmBadId.ok === false && rmBadId.reason === 'not_found', { rm, rmBadId });
 }
 
+async function sectionUnsubscribe(ctx: Ctx) {
+  const { A, B, inTenant, s } = ctx;
+  const prevSecret = process.env.UNSUBSCRIBE_SECRET;
+  process.env.UNSUBSCRIBE_SECRET = 'selftest-unsubscribe-secret';
+  try {
+    const tok = await import('../src/lib/ai-teammates/diyaa/unsubscribe-token');
+    const un = await import('../src/lib/ai-teammates/diyaa/unsubscribe');
+    const route = await import('../src/app/api/public/unsubscribe/[token]/route');
+    const stamp = Date.now();
+    // A unique client IP per run so reruns never share a rate-limit window.
+    const ipBase = `selftest-unsub-${stamp}-${Math.random().toString(36).slice(2)}`;
+    let ipN = 0;
+    const post = (token: string, body: string, ip = `${ipBase}-${ipN++}`) =>
+      route.POST(
+        new Request(`http://localhost/api/public/unsubscribe/${token}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-forwarded-for': ip },
+          body,
+        }),
+        { params: Promise.resolve({ token }) },
+      );
+    const rowsFor = (tenantId: string, email: string) =>
+      inTenant<Array<{ source: string; reason: string }>>(tenantId, (tx) =>
+        tx.select({ source: s.emailSuppressions.source, reason: s.emailSuppressions.reason }).from(s.emailSuppressions).where(sql`${s.emailSuppressions.email} = ${email}`),
+      );
+    const countAll = async () =>
+      (await inTenant<unknown[]>(A, (tx) => tx.select().from(s.emailSuppressions))).length + (await inTenant<unknown[]>(B, (tx) => tx.select().from(s.emailSuppressions))).length;
+
+    // ---- link confirm
+    const eLink = `unsub-link-${stamp}@acme.test`;
+    const tLink = tok.signUnsubscribeToken({ tenantId: A, email: eLink })!;
+    const rLink = await post(tLink, 'confirm=1');
+    const supLink = await rowsFor(A, eLink);
+    check(
+      'unsubscribe: valid token POST confirm=1 -> listed with source link, 303 /unsubscribe/done, no-store',
+      rLink.status === 303 && rLink.headers.get('location') === '/unsubscribe/done' && /no-store/.test(rLink.headers.get('cache-control') ?? '') &&
+        supLink.length === 1 && supLink[0]!.source === 'link' && supLink[0]!.reason === 'unsubscribe',
+      { status: rLink.status, loc: rLink.headers.get('location'), supLink },
+    );
+    const rAgain = await post(tLink, 'confirm=1');
+    check('unsubscribe: repeat POST is idempotent (303, still one row)', rAgain.status === 303 && (await rowsFor(A, eLink)).length === 1);
+
+    // ---- RFC 8058 one-click
+    const eOne = `Unsub-One-${stamp}@Acme.test`;
+    const tOne = tok.signUnsubscribeToken({ tenantId: A, email: eOne })!;
+    const rOne = await post(tOne, 'List-Unsubscribe=One-Click');
+    const supOne = await rowsFor(A, eOne.toLowerCase());
+    check(
+      'unsubscribe: POST List-Unsubscribe=One-Click -> listed with source one_click, 200 OK, no-store',
+      rOne.status === 200 && (await rOne.text()) === 'OK' && /no-store/.test(rOne.headers.get('cache-control') ?? '') && supOne.length === 1 && supOne[0]!.source === 'one_click',
+      { status: rOne.status, supOne },
+    );
+
+    // ---- bad bodies
+    const eBody = `unsub-body-${stamp}@acme.test`;
+    const tBody = tok.signUnsubscribeToken({ tenantId: A, email: eBody })!;
+    const rEmpty = await post(tBody, '');
+    const rWrong = await post(tBody, 'confirm=0&List-Unsubscribe=Maybe');
+    check('unsubscribe: body without confirm=1 or One-Click -> 400, nothing listed', rEmpty.status === 400 && rWrong.status === 400 && (await rowsFor(A, eBody)).length === 0, { e: rEmpty.status, w: rWrong.status });
+
+    // ---- preview
+    const ePrev = `jane.preview-${stamp}@acme.test`;
+    const tPrev = tok.signUnsubscribeToken({ tenantId: A, email: ePrev })!;
+    const before = await countAll();
+    const prev = await un.unsubscribePreview(tPrev);
+    const after = await countAll();
+    check('unsubscribe: unsubscribePreview never writes', before === after && (await rowsFor(A, ePrev)).length === 0, { before, after });
+    check(
+      'unsubscribe: preview returns only the masked email and workspace name',
+      !!prev && JSON.stringify(Object.keys(prev).sort()) === '["maskedEmail","workspaceName"]' && prev.maskedEmail === tok.maskEmail(ePrev) && prev.workspaceName === 'ZZ DIY A' && !prev.maskedEmail.includes('preview'),
+      prev,
+    );
+
+    // ---- tampered / truncated / garbage tokens
+    const eTam = `unsub-tamper-${stamp}@acme.test`;
+    const tTam = tok.signUnsubscribeToken({ tenantId: A, email: eTam })!;
+    const [payload, sig] = tTam.split('.') as [string, string];
+    const flipped = sig[0] === 'A' ? `B${sig.slice(1)}` : `A${sig.slice(1)}`;
+    const otherPayload = Buffer.from(JSON.stringify({ t: B, e: eTam }), 'utf8').toString('base64url');
+    const bad = [`${payload}.${flipped}`, tTam.slice(0, -3), `${otherPayload}.${sig}`, 'garbage', 'a'.repeat(5000), ''];
+    const badBefore = await countAll();
+    const badRes: Array<[number, number, string | null]> = [];
+    for (const t of bad) {
+      const l = await post(t, 'confirm=1');
+      const o = await post(t, 'List-Unsubscribe=One-Click');
+      badRes.push([l.status, o.status, l.headers.get('location')]);
+    }
+    const badPreviews = await Promise.all(bad.map((t) => un.unsubscribePreview(t)));
+    const badCores = await Promise.all(bad.map((t) => un.unsubscribeCore(t, 'link')));
+    check(
+      'unsubscribe: tampered token -> nothing listed, same status as success',
+      badRes.every(([l, o, loc]) => l === 303 && o === 200 && loc === '/unsubscribe/done') && (await countAll()) === badBefore &&
+        badPreviews.every((p) => p === null) && badCores.every((c) => c.ok === false),
+      { badRes, badPreviews, badCores },
+    );
+
+    // ---- token signed with another deployment's secret; token for a tenant that doesn't exist; non-uuid tenant
+    process.env.UNSUBSCRIBE_SECRET = 'some-other-deployment-secret';
+    const tForeign = tok.signUnsubscribeToken({ tenantId: B, email: `unsub-foreign-${stamp}@acme.test` })!;
+    process.env.UNSUBSCRIBE_SECRET = 'selftest-unsubscribe-secret';
+    const tGhost = tok.signUnsubscribeToken({ tenantId: '00000000-0000-4000-8000-000000000999', email: `ghost-${stamp}@acme.test` })!;
+    const tNotUuid = tok.signUnsubscribeToken({ tenantId: "x' or 1=1 --", email: `nouuid-${stamp}@acme.test` })!;
+    const foreignBefore = await countAll();
+    const pForeign = await un.unsubscribePreview(tForeign);
+    const cForeign = await un.unsubscribeCore(tForeign, 'one_click');
+    const rForeign = await post(tForeign, 'List-Unsubscribe=One-Click');
+    check(
+      "unsubscribe: other tenant's secret-signed token -> null, nothing listed, same status",
+      pForeign === null && cForeign.ok === false && rForeign.status === 200 && (await countAll()) === foreignBefore,
+      { pForeign, cForeign, status: rForeign.status },
+    );
+    const pGhost = await un.unsubscribePreview(tGhost);
+    const cGhost = await un.unsubscribeCore(tGhost, 'link');
+    const pNo = await un.unsubscribePreview(tNotUuid);
+    const cNo = await un.unsubscribeCore(tNotUuid, 'link');
+    check(
+      'unsubscribe: unknown or non-uuid tenant in a validly signed token -> null / not ok, no throw',
+      pGhost === null && cGhost.ok === false && pNo === null && cNo.ok === false,
+      { pGhost, cGhost, pNo, cNo },
+    );
+
+    // ---- missing secret
+    delete process.env.UNSUBSCRIBE_SECRET;
+    const pNoSecret = await un.unsubscribePreview(tPrev);
+    process.env.UNSUBSCRIBE_SECRET = 'selftest-unsubscribe-secret';
+    check('unsubscribe: no UNSUBSCRIBE_SECRET -> preview null', pNoSecret === null);
+
+    // ---- rate limit: 30 per minute per IP, then 429
+    const ip = `${ipBase}-rl`;
+    const statuses: number[] = [];
+    for (let i = 0; i < 31; i++) statuses.push((await post('garbage', 'confirm=1', ip)).status);
+    check('unsubscribe: 31st request in a minute from one IP -> 429', statuses.slice(0, 30).every((x) => x === 303) && statuses[30] === 429, statuses);
+
+    // ---- no GET handler: Next answers 405 for any method the route does not export
+    const mod = route as Record<string, unknown>;
+    check('unsubscribe: GET on the route -> 405 (no GET/HEAD export)', typeof mod.POST === 'function' && !('GET' in mod) && !('HEAD' in mod) && mod.dynamic === 'force-dynamic', Object.keys(mod));
+  } finally {
+    if (prevSecret === undefined) delete process.env.UNSUBSCRIBE_SECRET;
+    else process.env.UNSUBSCRIBE_SECRET = prevSecret;
+  }
+}
+
 async function main() {
   const { db, client } = await import('../src/db/index');
   const s = await import('../src/db/schema');
@@ -1339,6 +1481,7 @@ async function main() {
     await sectionTriggers(ctx);
     await sectionQueue(ctx);
     await sectionSuppressionActions(ctx);
+    await sectionUnsubscribe(ctx);
   } catch (err) {
     check('selftest crashed', false, `${String(err)} | cause: ${String((err as { cause?: unknown }).cause ?? '')}`);
   } finally {

@@ -21,6 +21,9 @@ const PUBLIC_PATHS = [
   '/sso/askmira',
   // Hosted lead-capture forms (public by design).
   '/f',
+  // Unsubscribe confirm page from Diyaa's first-touch emails (public by design;
+  // its POST lives under /api/public/).
+  '/unsubscribe',
 ];
 // Inngest verifies its own requests via signed headers — auth here is the
 // wrong layer. AskMiraa's server-to-server calls carry their own signed token;
