@@ -47,10 +47,32 @@ function ensureHandlersRegistered(): Promise<unknown> {
 
 let inngestUnreachableLogged = false;
 
+/**
+ * INNGEST_FORCE_LOCAL=1 skips Inngest and runs every event's handlers in
+ * this process, as the unreachable fallback does. For when Inngest accepts
+ * events but will not run them (e.g. the plan's monthly execution limit is
+ * reached and new runs are paused), which the send call cannot detect.
+ * Crons still need Inngest.
+ */
+export function inngestForcedLocal(env: Record<string, string | undefined> = process.env): boolean {
+  const v = env.INNGEST_FORCE_LOCAL?.trim().toLowerCase();
+  return v === '1' || v === 'true';
+}
+
 export async function sendWorkflowEvent<TName extends WorkflowEventName>(
   name: TName,
   data: WorkflowEvents[TName],
 ): Promise<void> {
+  if (inngestForcedLocal()) {
+    try {
+      await ensureHandlersRegistered();
+      await dispatchLocally(name, data);
+      incr('inngest.local.dispatched', 1, { name });
+    } catch (err) {
+      logger.error('local dispatcher failed', { name, error: err instanceof Error ? err.message : String(err) });
+    }
+    return;
+  }
   try {
     // Inngest v4's send signature is structurally permissive without a
     // bound schema record on the client. Our outer generic gives us type
@@ -114,6 +136,8 @@ export const BATCH_SEND_CHUNK = 100;
 export type BatchSendOpts = {
   send?: (events: Array<{ name: string; data: unknown }>) => Promise<unknown>;
   dispatch?: typeof dispatchLocally;
+  /** Overrides INNGEST_FORCE_LOCAL. */
+  forceLocal?: boolean;
 };
 
 /** One workflow event of any type, payload checked against its name. */
@@ -149,6 +173,21 @@ function countByName(events: AnyWorkflowEvent[]): Map<string, number> {
 export async function sendWorkflowEvents(events: AnyWorkflowEvent[], opts: BatchSendOpts = {}): Promise<void> {
   const send =
     opts.send ?? ((evs: Array<{ name: string; data: unknown }>) => inngest.send(evs as unknown as Parameters<typeof inngest.send>[0]));
+  const dispatch = opts.dispatch ?? dispatchLocally;
+  const startLocally = (chunk: AnyWorkflowEvent[]) => {
+    const ready = opts.dispatch ? Promise.resolve() : ensureHandlersRegistered();
+    for (const e of chunk) {
+      // Fire-and-forget: never awaited by the caller.
+      void ready
+        .then(() => dispatch(e.name, e.data as never))
+        .then(() => incr('inngest.local.dispatched', 1, { name: e.name }))
+        .catch((dispatchErr) => captureError(dispatchErr, { category: 'inngest.local-dispatcher', severity: 'medium', retryable: false, fields: { event: e.name } }));
+    }
+  };
+  if (opts.forceLocal ?? inngestForcedLocal()) {
+    startLocally(events);
+    return;
+  }
   for (let i = 0; i < events.length; i += BATCH_SEND_CHUNK) {
     const chunk = events.slice(i, i + BATCH_SEND_CHUNK);
     const counts = countByName(chunk);
@@ -165,15 +204,7 @@ export async function sendWorkflowEvents(events: AnyWorkflowEvent[], opts: Batch
         continue;
       }
       markUnreachable(chunk[0]!.name);
-      const dispatch = opts.dispatch ?? dispatchLocally;
-      const ready = opts.dispatch ? Promise.resolve() : ensureHandlersRegistered();
-      for (const e of chunk) {
-        // Fire-and-forget: never awaited by the caller.
-        void ready
-          .then(() => dispatch(e.name, e.data as never))
-          .then(() => incr('inngest.local.dispatched', 1, { name: e.name }))
-          .catch((dispatchErr) => captureError(dispatchErr, { category: 'inngest.local-dispatcher', severity: 'medium', retryable: false, fields: { event: e.name } }));
-      }
+      startLocally(chunk);
     }
   }
 }
