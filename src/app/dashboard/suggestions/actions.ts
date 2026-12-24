@@ -77,8 +77,6 @@ export async function saveDraftEditsAction(suggestionId: string, edits: DraftEdi
   return out;
 }
 
-export type { BulkResult };
-
 /**
  * Bulk accept / reject (at most 50). Accept takes only field updates with
  * confidence >= 0.8, checked on the server; reject needs a reason code for
